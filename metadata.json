@@ -1,0 +1,6 @@
+{
+  "name": "Vértice Meet",
+  "description": "Plataforma de videoconferência e comunicação em tempo real com salas instantâneas, compartilhamento de tela, chat, reações e legendas ao vivo.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

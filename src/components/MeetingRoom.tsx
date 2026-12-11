@@ -1,0 +1,802 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Captions,
+  Check,
+  Copy,
+  Hand,
+  Info,
+  LayoutGrid,
+  Maximize2,
+  MessageSquare,
+  Mic,
+  MicOff,
+  MonitorOff,
+  MonitorUp,
+  PhoneOff,
+  Settings,
+  Smile,
+  Users,
+  Video,
+  VideoOff,
+  X,
+} from 'lucide-react';
+import type { MediaDeviceLists } from '../hooks/useMediaDevices';
+import { useMeetingRoom } from '../hooks/useMeetingRoom';
+import type { Participant } from '../types/meeting';
+import { buildShareUrl, formatDuration } from '../utils/roomCode';
+import { MeetingSidebar, type SidebarTab } from './MeetingSidebar';
+import { ParticipantTile } from './ParticipantTile';
+
+const REACTION_EMOJIS = ['👍', '👏', '❤️', '🎉', '😂', '😮'];
+
+interface MeetingRoomProps {
+  roomCode: string;
+  participantId: string;
+  displayName: string;
+  avatarColor: string;
+  localStream: MediaStream | null;
+  screenStream: MediaStream | null;
+  isMuted: boolean;
+  isCameraOff: boolean;
+  isMirrorEnabled: boolean;
+  onToggleMirror: (val: boolean) => void;
+  devices: MediaDeviceLists;
+  selectedAudioInput: string;
+  selectedVideoInput: string;
+  selectedAudioOutput: string;
+  onSelectAudioInput: (id: string) => void;
+  onSelectVideoInput: (id: string) => void;
+  onSelectAudioOutput: (id: string) => void;
+  onToggleMute: () => void;
+  onToggleCamera: () => void;
+  onStartScreenShare: () => Promise<MediaStream | null>;
+  onStopScreenShare: () => void;
+  onLeave: () => void;
+}
+
+export function MeetingRoom({
+  roomCode,
+  participantId,
+  displayName,
+  avatarColor,
+  localStream,
+  screenStream,
+  isMuted,
+  isCameraOff,
+  isMirrorEnabled,
+  onToggleMirror,
+  devices,
+  selectedAudioInput,
+  selectedVideoInput,
+  selectedAudioOutput,
+  onSelectAudioInput,
+  onSelectVideoInput,
+  onSelectAudioOutput,
+  onToggleMute,
+  onToggleCamera,
+  onStartScreenShare,
+  onStopScreenShare,
+  onLeave,
+}: MeetingRoomProps) {
+  const [handRaised, setHandRaised] = useState(false);
+  const [layoutMode, setLayoutMode] = useState<'grid' | 'spotlight'>('grid');
+  const [pinnedId, setPinnedId] = useState<string | null>(null);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [sidebarTab, setSidebarTab] = useState<SidebarTab>('chat');
+  const [unreadChat, setUnreadChat] = useState(0);
+  const [showReactionsMenu, setShowReactionsMenu] = useState(false);
+  const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [copiedCode, setCopiedCode] = useState(false);
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
+
+  const prevMessageCountRef = useRef(0);
+
+  const {
+    connectionState,
+    participants,
+    remoteStreams,
+    messages,
+    reactions,
+    captions,
+    captionsEnabled,
+    setCaptionsEnabled,
+    captionsSupported,
+    serverError,
+    sendChatMessage,
+    sendReaction,
+  } = useMeetingRoom({
+    roomCode,
+    participantId,
+    displayName,
+    avatarColor,
+    localStream,
+    screenStream,
+    isMuted,
+    isCameraOff,
+    handRaised,
+    enabled: true,
+  });
+
+  // Meeting elapsed timer
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setElapsedSeconds((prev) => prev + 1);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  // Track unread chat messages when drawer is closed or on another tab
+  useEffect(() => {
+    if (messages.length > prevMessageCountRef.current) {
+      const added = messages.length - prevMessageCountRef.current;
+      if (!sidebarOpen || sidebarTab !== 'chat') {
+        setUnreadChat((prev) => prev + added);
+      }
+    }
+    prevMessageCountRef.current = messages.length;
+  }, [messages.length, sidebarOpen, sidebarTab]);
+
+  useEffect(() => {
+    if (sidebarOpen && sidebarTab === 'chat') {
+      setUnreadChat(0);
+    }
+  }, [sidebarOpen, sidebarTab]);
+
+  // Keyboard shortcuts
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+      const key = e.key.toLowerCase();
+      if (key === 'm') {
+        e.preventDefault();
+        onToggleMute();
+      } else if (key === 'v') {
+        e.preventDefault();
+        onToggleCamera();
+      } else if (key === 'h') {
+        e.preventDefault();
+        setHandRaised((prev) => !prev);
+      } else if (key === 'c') {
+        e.preventDefault();
+        setSidebarTab('chat');
+        setSidebarOpen((prev) => !prev);
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [onToggleCamera, onToggleMute]);
+
+  // Ensure local participant is always represented even before first WS snapshot settles
+  const effectiveParticipants: Participant[] = useMemo(() => {
+    const hasLocal = participants.some((p) => p.id === participantId);
+    if (hasLocal) return participants;
+    return [
+      {
+        id: participantId,
+        name: displayName,
+        isMuted,
+        isCameraOff,
+        isScreenSharing: Boolean(screenStream),
+        handRaised,
+        joinedAt: Date.now(),
+        avatarColor,
+      },
+      ...participants,
+    ];
+  }, [
+    avatarColor,
+    displayName,
+    handRaised,
+    isCameraOff,
+    isMuted,
+    participantId,
+    participants,
+    screenStream,
+  ]);
+
+  const activeScreenSharer = effectiveParticipants.find((p) => p.isScreenSharing) || null;
+  const spotlightParticipant =
+    effectiveParticipants.find((p) => p.id === pinnedId) ||
+    activeScreenSharer ||
+    (layoutMode === 'spotlight'
+      ? effectiveParticipants.find((p) => p.id !== participantId) || effectiveParticipants[0]
+      : null);
+
+  const isSpotlightView = Boolean(
+    spotlightParticipant && effectiveParticipants.length > 1 && (layoutMode === 'spotlight' || pinnedId || activeScreenSharer),
+  );
+
+  const openDrawer = (tab: SidebarTab) => {
+    if (sidebarOpen && sidebarTab === tab) {
+      setSidebarOpen(false);
+    } else {
+      setSidebarTab(tab);
+      setSidebarOpen(true);
+    }
+  };
+
+  const handleToggleScreenShare = async () => {
+    if (screenStream) {
+      onStopScreenShare();
+    } else {
+      await onStartScreenShare();
+    }
+  };
+
+  const handleCopyInvite = async () => {
+    try {
+      await navigator.clipboard.writeText(buildShareUrl(roomCode));
+      setCopiedCode(true);
+      window.setTimeout(() => setCopiedCode(false), 2000);
+    } catch {
+      // ignore
+    }
+  };
+
+  const getGridClass = (count: number) => {
+    if (count <= 1) return 'grid-cols-1 max-w-4xl mx-auto w-full';
+    if (count === 2) return 'grid-cols-1 md:grid-cols-2';
+    if (count <= 4) return 'grid-cols-1 sm:grid-cols-2';
+    if (count <= 6) return 'grid-cols-2 lg:grid-cols-3';
+    return 'grid-cols-2 md:grid-cols-3 xl:grid-cols-4';
+  };
+
+  const getStreamForParticipant = (p: Participant): MediaStream | null => {
+    if (p.id === participantId) {
+      return screenStream || localStream;
+    }
+    return remoteStreams[p.id] || null;
+  };
+
+  return (
+    <div className="h-dvh w-full bg-[#0B1120] text-slate-100 flex flex-col overflow-hidden">
+      {/* Subtle Top Bar */}
+      <header className="h-12 px-4 sm:px-6 border-b border-slate-800/80 bg-[#0F172A] flex items-center justify-between gap-4 shrink-0">
+        <div className="flex items-center gap-3 min-w-0">
+          <span className="font-display text-sm font-bold text-white whitespace-nowrap">
+            Vértice Meet
+          </span>
+          <span className="text-slate-600" aria-hidden="true">
+            ·
+          </span>
+          <span className="font-mono text-xs text-slate-300 truncate">{roomCode}</span>
+          {connectionState === 'reconnecting' && (
+            <span className="text-xs text-amber-400 font-medium whitespace-nowrap">
+              Reconectando...
+            </span>
+          )}
+          {serverError && (
+            <span className="text-xs text-red-400 font-medium truncate">{serverError}</span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          {effectiveParticipants.length > 1 && (
+            <button
+              type="button"
+              onClick={() => {
+                if (pinnedId) setPinnedId(null);
+                setLayoutMode((prev) => (prev === 'grid' ? 'spotlight' : 'grid'));
+              }}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-300 hover:text-white bg-slate-800/80 hover:bg-slate-800 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+            >
+              {isSpotlightView ? (
+                <>
+                  <LayoutGrid className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span className="hidden sm:inline">Grade</span>
+                </>
+              ) : (
+                <>
+                  <Maximize2 className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span className="hidden sm:inline">Destaque</span>
+                </>
+              )}
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={handleCopyInvite}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-200 bg-slate-800/80 hover:bg-slate-800 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+          >
+            {copiedCode ? (
+              <>
+                <Check className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
+                <span>Copiado</span>
+              </>
+            ) : (
+              <>
+                <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Copiar link</span>
+              </>
+            )}
+          </button>
+        </div>
+      </header>
+
+      {/* Main Video Stage + Optional Side Drawer */}
+      <div className="flex-1 flex min-h-0 relative">
+        <main className="flex-1 min-w-0 p-3 sm:p-4 flex flex-col relative overflow-hidden">
+          {isSpotlightView && spotlightParticipant ? (
+            <div className="flex-1 min-h-0 flex flex-col lg:flex-row gap-3">
+              {/* Primary Stage */}
+              <div className="flex-1 min-h-0">
+                <ParticipantTile
+                  participant={spotlightParticipant}
+                  stream={getStreamForParticipant(spotlightParticipant)}
+                  isLocal={spotlightParticipant.id === participantId}
+                  isMirrored={isMirrorEnabled}
+                  isPinned={pinnedId === spotlightParticipant.id}
+                  onTogglePin={(id) => setPinnedId((prev) => (prev === id ? null : id))}
+                  audioOutputDeviceId={selectedAudioOutput}
+                />
+              </div>
+
+              {/* Filmstrip */}
+              <div className="h-32 lg:h-full lg:w-64 shrink-0 flex lg:flex-col gap-3 overflow-x-auto lg:overflow-y-auto">
+                {effectiveParticipants
+                  .filter((p) => p.id !== spotlightParticipant.id)
+                  .map((p) => (
+                    <div key={p.id} className="w-48 lg:w-full h-full lg:h-40 shrink-0">
+                      <ParticipantTile
+                        participant={p}
+                        stream={getStreamForParticipant(p)}
+                        isLocal={p.id === participantId}
+                        isMirrored={isMirrorEnabled}
+                        isPinned={pinnedId === p.id}
+                        onTogglePin={(id) => setPinnedId((prev) => (prev === id ? null : id))}
+                        audioOutputDeviceId={selectedAudioOutput}
+                        compact
+                      />
+                    </div>
+                  ))}
+              </div>
+            </div>
+          ) : (
+            <div
+              className={`flex-1 min-h-0 grid gap-3 auto-rows-fr ${getGridClass(
+                effectiveParticipants.length,
+              )}`}
+            >
+              {effectiveParticipants.map((p) => (
+                <ParticipantTile
+                  key={p.id}
+                  participant={p}
+                  stream={getStreamForParticipant(p)}
+                  isLocal={p.id === participantId}
+                  isMirrored={isMirrorEnabled}
+                  isPinned={pinnedId === p.id}
+                  onTogglePin={(id) => setPinnedId((prev) => (prev === id ? null : id))}
+                  audioOutputDeviceId={selectedAudioOutput}
+                />
+              ))}
+            </div>
+          )}
+
+          {/* Solo Helper Banner */}
+          {effectiveParticipants.length === 1 && (
+            <div className="mt-3 mx-auto flex flex-wrap items-center justify-center gap-3 px-4 py-2 rounded-xl bg-slate-900/90 border border-slate-800 text-xs text-slate-300">
+              <span>Você é o único participante na sala no momento.</span>
+              <button
+                type="button"
+                onClick={handleCopyInvite}
+                className="font-semibold text-blue-400 hover:text-blue-300 cursor-pointer"
+              >
+                {copiedCode ? 'Link copiado!' : 'Copiar link para convidar alguém'}
+              </button>
+            </div>
+          )}
+
+          {/* Floating Reactions Overlay */}
+          <div className="pointer-events-none absolute inset-x-0 bottom-6 flex justify-center">
+            <div className="relative w-80 h-44">
+              {reactions.map((r, index) => (
+                <div
+                  key={r.id}
+                  className="animate-reaction-float absolute bottom-0 flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-900/85 border border-slate-700/80 shadow-lg"
+                  style={{
+                    left: `${18 + ((index * 23) % 62)}%`,
+                  }}
+                >
+                  <span className="text-xl leading-none">{r.emoji}</span>
+                  <span className="text-[11px] font-medium text-slate-200 whitespace-nowrap">
+                    {r.senderName}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* Live Captions Bar */}
+          {captionsEnabled && (
+            <div className="mt-2 mx-auto max-w-2xl w-full px-4 py-2.5 rounded-xl bg-black/80 border border-slate-800 text-center">
+              {!captionsSupported ? (
+                <p className="text-xs text-amber-300">
+                  Legendas automáticas por voz não são suportadas neste navegador (use Chrome ou
+                  Edge com microfone ativo).
+                </p>
+              ) : captions.length === 0 ? (
+                <p className="text-xs text-slate-400">
+                  Legendas ao vivo ativadas (pt-BR) · Fale para transcrever...
+                </p>
+              ) : (
+                <div className="space-y-1">
+                  {captions.map((c) => (
+                    <p key={c.id} className="text-sm text-white leading-snug">
+                      <span className="font-semibold text-blue-300 mr-1.5">
+                        {c.senderName}:
+                      </span>
+                      <span className={c.isFinal ? 'text-white' : 'text-slate-300'}>
+                        {c.text}
+                      </span>
+                    </p>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </main>
+
+        {/* Side Drawer (Desktop docked, Mobile full overlay) */}
+        {sidebarOpen && (
+          <div className="fixed inset-0 z-30 sm:static sm:inset-auto sm:z-auto flex justify-end bg-black/50 sm:bg-transparent">
+            <MeetingSidebar
+              activeTab={sidebarTab}
+              onTabChange={setSidebarTab}
+              onClose={() => setSidebarOpen(false)}
+              roomCode={roomCode}
+              participants={effectiveParticipants}
+              localParticipantId={participantId}
+              pinnedId={pinnedId}
+              onTogglePin={(id) => setPinnedId((prev) => (prev === id ? null : id))}
+              messages={messages}
+              onSendMessage={sendChatMessage}
+            />
+          </div>
+        )}
+      </div>
+
+      {/* Bottom Control Dock */}
+      <footer className="h-20 px-4 sm:px-6 border-t border-slate-800/80 bg-[#0F172A] flex items-center justify-between gap-4 shrink-0">
+        {/* Left: Timer & Code */}
+        <div className="hidden md:flex items-center gap-3 min-w-0">
+          <span className="font-mono text-sm font-medium text-slate-200 tabular-nums">
+            {formatDuration(elapsedSeconds)}
+          </span>
+          <span className="text-slate-600" aria-hidden="true">
+            |
+          </span>
+          <span className="font-mono text-xs text-slate-400 truncate">{roomCode}</span>
+        </div>
+
+        {/* Center: Primary Call Controls */}
+        <div className="flex items-center justify-center gap-2 sm:gap-2.5 flex-1 md:flex-initial">
+          <button
+            type="button"
+            onClick={onToggleMute}
+            aria-label={isMuted ? 'Ativar microfone (M)' : 'Desativar microfone (M)'}
+            title={isMuted ? 'Ativar microfone (M)' : 'Desativar microfone (M)'}
+            className={`w-11 h-11 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
+              isMuted
+                ? 'bg-red-600 hover:bg-red-700 text-white'
+                : 'bg-slate-800 hover:bg-slate-700 text-slate-100'
+            }`}
+          >
+            {isMuted ? <MicOff className="w-5 h-5" /> : <Mic className="w-5 h-5" />}
+          </button>
+
+          <button
+            type="button"
+            onClick={onToggleCamera}
+            aria-label={isCameraOff ? 'Ligar câmera (V)' : 'Desligar câmera (V)'}
+            title={isCameraOff ? 'Ligar câmera (V)' : 'Desligar câmera (V)'}
+            className={`w-11 h-11 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
+              isCameraOff
+                ? 'bg-red-600 hover:bg-red-700 text-white'
+                : 'bg-slate-800 hover:bg-slate-700 text-slate-100'
+            }`}
+          >
+            {isCameraOff ? <VideoOff className="w-5 h-5" /> : <Video className="w-5 h-5" />}
+          </button>
+
+          <button
+            type="button"
+            onClick={handleToggleScreenShare}
+            aria-label={screenStream ? 'Parar compartilhamento de tela' : 'Compartilhar tela'}
+            title={screenStream ? 'Parar apresentação' : 'Compartilhar tela'}
+            className={`w-11 h-11 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
+              screenStream
+                ? 'bg-blue-600 hover:bg-blue-700 text-white'
+                : 'bg-slate-800 hover:bg-slate-700 text-slate-100'
+            }`}
+          >
+            {screenStream ? (
+              <MonitorOff className="w-5 h-5" />
+            ) : (
+              <MonitorUp className="w-5 h-5" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setHandRaised((prev) => !prev)}
+            aria-label={handRaised ? 'Baixar a mão (H)' : 'Levantar a mão (H)'}
+            title={handRaised ? 'Baixar a mão (H)' : 'Levantar a mão (H)'}
+            className={`w-11 h-11 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
+              handRaised
+                ? 'bg-amber-500 hover:bg-amber-600 text-slate-950'
+                : 'bg-slate-800 hover:bg-slate-700 text-slate-100'
+            }`}
+          >
+            <Hand className="w-5 h-5" />
+          </button>
+
+          {/* Reactions Menu */}
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setShowReactionsMenu((prev) => !prev)}
+              aria-label="Enviar reação"
+              title="Enviar reação"
+              className={`w-11 h-11 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
+                showReactionsMenu
+                  ? 'bg-blue-600 text-white'
+                  : 'bg-slate-800 hover:bg-slate-700 text-slate-100'
+              }`}
+            >
+              <Smile className="w-5 h-5" />
+            </button>
+
+            {showReactionsMenu && (
+              <div className="absolute bottom-14 left-1/2 -translate-x-1/2 px-2 py-1.5 rounded-2xl bg-slate-900 border border-slate-700 shadow-xl flex items-center gap-1 z-20">
+                {REACTION_EMOJIS.map((emoji) => (
+                  <button
+                    key={emoji}
+                    type="button"
+                    onClick={() => {
+                      sendReaction(emoji);
+                      setShowReactionsMenu(false);
+                    }}
+                    className="w-9 h-9 rounded-xl hover:bg-slate-800 text-lg flex items-center justify-center transition-transform hover:scale-110 cursor-pointer"
+                  >
+                    {emoji}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setCaptionsEnabled((prev) => !prev)}
+            aria-label="Legendas ao vivo"
+            title="Legendas ao vivo"
+            className={`hidden sm:flex w-11 h-11 rounded-full items-center justify-center transition-colors cursor-pointer ${
+              captionsEnabled
+                ? 'bg-blue-600 hover:bg-blue-700 text-white'
+                : 'bg-slate-800 hover:bg-slate-700 text-slate-100'
+            }`}
+          >
+            <Captions className="w-5 h-5" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowSettingsModal(true)}
+            aria-label="Configurações de áudio e vídeo"
+            title="Configurações de áudio e vídeo"
+            className="hidden sm:flex w-11 h-11 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-100 items-center justify-center transition-colors cursor-pointer"
+          >
+            <Settings className="w-5 h-5" />
+          </button>
+
+          <button
+            type="button"
+            onClick={onLeave}
+            aria-label="Sair da chamada"
+            title="Sair da chamada"
+            className="px-4 h-11 rounded-full bg-red-600 hover:bg-red-700 text-white flex items-center justify-center gap-2 text-sm font-semibold transition-colors cursor-pointer ml-1"
+          >
+            <PhoneOff className="w-4 h-4" aria-hidden="true" />
+            <span className="hidden sm:inline">Sair</span>
+          </button>
+        </div>
+
+        {/* Right: Drawer Controls */}
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => openDrawer('participants')}
+            aria-label="Participantes"
+            title="Participantes"
+            className={`h-10 px-3 rounded-xl flex items-center gap-1.5 text-xs font-medium transition-colors cursor-pointer tabular-nums ${
+              sidebarOpen && sidebarTab === 'participants'
+                ? 'bg-blue-600 text-white'
+                : 'bg-slate-800/80 hover:bg-slate-800 text-slate-200'
+            }`}
+          >
+            <Users className="w-4 h-4" aria-hidden="true" />
+            <span className="hidden sm:inline">{effectiveParticipants.length}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => openDrawer('chat')}
+            aria-label="Chat da reunião"
+            title="Chat da reunião (C)"
+            className={`relative h-10 px-3 rounded-xl flex items-center gap-1.5 text-xs font-medium transition-colors cursor-pointer ${
+              sidebarOpen && sidebarTab === 'chat'
+                ? 'bg-blue-600 text-white'
+                : 'bg-slate-800/80 hover:bg-slate-800 text-slate-200'
+            }`}
+          >
+            <MessageSquare className="w-4 h-4" aria-hidden="true" />
+            <span className="hidden sm:inline">Chat</span>
+            {unreadChat > 0 && (
+              <span className="px-1.5 py-0.5 text-[10px] font-bold bg-blue-500 text-white rounded-full tabular-nums">
+                {unreadChat}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => openDrawer('details')}
+            aria-label="Detalhes da sala"
+            title="Detalhes da sala"
+            className={`w-10 h-10 rounded-xl flex items-center justify-center transition-colors cursor-pointer ${
+              sidebarOpen && sidebarTab === 'details'
+                ? 'bg-blue-600 text-white'
+                : 'bg-slate-800/80 hover:bg-slate-800 text-slate-200'
+            }`}
+          >
+            <Info className="w-4 h-4" />
+          </button>
+        </div>
+      </footer>
+
+      {/* Device & Preferences Modal */}
+      {showSettingsModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="settings-modal-title"
+          className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4"
+        >
+          <div className="w-full max-w-md rounded-2xl bg-slate-900 border border-slate-800 p-6 space-y-5">
+            <div className="flex items-center justify-between">
+              <h2 id="settings-modal-title" className="font-display text-lg font-bold text-white">
+                Configurações da chamada
+              </h2>
+              <button
+                type="button"
+                onClick={() => setShowSettingsModal(false)}
+                aria-label="Fechar configurações"
+                className="w-8 h-8 rounded-lg flex items-center justify-center text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-4">
+              <div>
+                <label
+                  htmlFor="modal-mic-select"
+                  className="block text-xs font-medium text-slate-300 mb-1.5"
+                >
+                  Microfone
+                </label>
+                <select
+                  id="modal-mic-select"
+                  value={selectedAudioInput}
+                  onChange={(e) => onSelectAudioInput(e.target.value)}
+                  className="w-full px-3 py-2 text-sm bg-slate-950 border border-slate-700 rounded-lg text-slate-100 focus:outline-none focus:border-blue-500"
+                >
+                  {devices.audioInputs.length === 0 ? (
+                    <option value="">Nenhum microfone disponível</option>
+                  ) : (
+                    devices.audioInputs.map((d, i) => (
+                      <option key={d.deviceId || i} value={d.deviceId}>
+                        {d.label || `Microfone ${i + 1}`}
+                      </option>
+                    ))
+                  )}
+                </select>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="modal-cam-select"
+                  className="block text-xs font-medium text-slate-300 mb-1.5"
+                >
+                  Câmera
+                </label>
+                <select
+                  id="modal-cam-select"
+                  value={selectedVideoInput}
+                  onChange={(e) => onSelectVideoInput(e.target.value)}
+                  className="w-full px-3 py-2 text-sm bg-slate-950 border border-slate-700 rounded-lg text-slate-100 focus:outline-none focus:border-blue-500"
+                >
+                  {devices.videoInputs.length === 0 ? (
+                    <option value="">Nenhuma câmera disponível</option>
+                  ) : (
+                    devices.videoInputs.map((d, i) => (
+                      <option key={d.deviceId || i} value={d.deviceId}>
+                        {d.label || `Câmera ${i + 1}`}
+                      </option>
+                    ))
+                  )}
+                </select>
+              </div>
+
+              {devices.audioOutputs.length > 0 && (
+                <div>
+                  <label
+                    htmlFor="modal-speaker-select"
+                    className="block text-xs font-medium text-slate-300 mb-1.5"
+                  >
+                    Saída de áudio
+                  </label>
+                  <select
+                    id="modal-speaker-select"
+                    value={selectedAudioOutput}
+                    onChange={(e) => onSelectAudioOutput(e.target.value)}
+                    className="w-full px-3 py-2 text-sm bg-slate-950 border border-slate-700 rounded-lg text-slate-100 focus:outline-none focus:border-blue-500"
+                  >
+                    {devices.audioOutputs.map((d, i) => (
+                      <option key={d.deviceId || i} value={d.deviceId}>
+                        {d.label || `Alto-falante ${i + 1}`}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              <label className="flex items-center justify-between pt-2 cursor-pointer">
+                <span className="text-sm text-slate-200">Espelhar minha câmera</span>
+                <input
+                  type="checkbox"
+                  checked={isMirrorEnabled}
+                  onChange={(e) => onToggleMirror(e.target.checked)}
+                  className="w-4 h-4 accent-blue-600 rounded"
+                />
+              </label>
+
+              <label className="flex items-center justify-between cursor-pointer">
+                <span className="text-sm text-slate-200">Legendas automáticas (pt-BR)</span>
+                <input
+                  type="checkbox"
+                  checked={captionsEnabled}
+                  onChange={(e) => setCaptionsEnabled(e.target.checked)}
+                  className="w-4 h-4 accent-blue-600 rounded"
+                />
+              </label>
+            </div>
+
+            <div className="pt-2 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setShowSettingsModal(false)}
+                className="px-4 py-2 text-sm font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg cursor-pointer"
+              >
+                Concluído
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
