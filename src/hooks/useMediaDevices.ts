@@ -313,7 +313,7 @@ export function useMediaDevices() {
     const audioTracks = currentStream?.getAudioTracks() || [];
     const hasLiveAudioTrack = audioTracks.some((t) => t.readyState === 'live');
 
-    // Acquire microphone track independently WITHOUT stopping the active camera!
+    // Acquire microphone track independently WITHOUT stopping the active camera first
     if (!currentStream || !hasLiveAudioTrack) {
       try {
         const audioOnly =
@@ -330,6 +330,11 @@ export function useMediaDevices() {
 
         const newAudioTrack = audioOnly.getAudioTracks()[0];
         if (newAudioTrack) {
+          newAudioTrack.onended = () => {
+            if (localStreamRef.current?.getAudioTracks().includes(newAudioTrack)) {
+              setIsMuted(true);
+            }
+          };
           if (currentStream) {
             currentStream.getAudioTracks().forEach((t) => {
               currentStream.removeTrack(t);
@@ -349,6 +354,23 @@ export function useMediaDevices() {
           return;
         }
       } catch (err) {
+        // On some Android/WebView devices, opening audio after video is already running fails
+        // unless both are requested together in one getUserMedia call.
+        const errName =
+          err && typeof err === 'object' && 'name' in err ? String((err as { name: string }).name) : '';
+        if (errName !== 'NotAllowedError' && errName !== 'PermissionDeniedError') {
+          const recovered = await initLocalMedia({
+            audioDeviceId: selectedAudioInput || undefined,
+            videoDeviceId: selectedVideoInput || undefined,
+            preferredFacingMode: facingModeRef.current,
+            preserveCameraState: true,
+          });
+          if (recovered && recovered.getAudioTracks().some((t) => t.readyState === 'live')) {
+            setIsMuted(false);
+            setMediaError(null);
+            return;
+          }
+        }
         setMediaError(formatMediaErrorMessage(err, 'audio'));
         return;
       }
@@ -361,7 +383,7 @@ export function useMediaDevices() {
       });
       return next;
     });
-  }, [refreshDevices, selectedAudioInput]);
+  }, [initLocalMedia, refreshDevices, selectedAudioInput, selectedVideoInput]);
 
   const toggleCamera = useCallback(async () => {
     const currentStream = localStreamRef.current;

@@ -117,6 +117,8 @@ export default function App() {
 
   const handleCreateMeeting = useCallback(async () => {
     setIsCreating(true);
+    lobbyInitAttemptedRef.current = true;
+    void initLocalMedia();
     try {
       const res = await fetch('/api/rooms', { method: 'POST' });
       if (!res.ok) throw new Error('Falha ao criar sala');
@@ -133,12 +135,17 @@ export default function App() {
     } finally {
       setIsCreating(false);
     }
-  }, []);
+  }, [initLocalMedia]);
 
-  const handleJoinCode = useCallback((code: string) => {
-    setRoomCode(code);
-    setStage('lobby');
-  }, []);
+  const handleJoinCode = useCallback(
+    (code: string) => {
+      lobbyInitAttemptedRef.current = true;
+      void initLocalMedia();
+      setRoomCode(code);
+      setStage('lobby');
+    },
+    [initLocalMedia],
+  );
 
   const handleEnterRoom = useCallback(() => {
     const trimmed = displayName.trim() || 'Convidado';
@@ -162,6 +169,7 @@ export default function App() {
   }, [stopLocalMedia, stopScreenShare]);
 
   const handleRejoinLobby = useCallback(() => {
+    lobbyInitAttemptedRef.current = true;
     setStage('lobby');
     void initLocalMedia();
   }, [initLocalMedia]);
@@ -308,6 +316,7 @@ export default function App() {
       }}
       onStartScreenShare={startScreenShare}
       onStopScreenShare={stopScreenShare}
+      mediaError={mediaError}
       onLeave={handleLeaveRoom}
     />
   );

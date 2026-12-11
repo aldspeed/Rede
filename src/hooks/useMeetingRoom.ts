@@ -33,6 +33,7 @@ interface PeerState {
   ignoreOffer: boolean;
   isPolite: boolean;
   initialOfferSent: boolean;
+  needsRenegotiation: boolean;
   remoteJoinedAt: number;
   pendingCandidates: RTCIceCandidateInit[];
   disconnectTimer: number | null;
@@ -230,7 +231,7 @@ export function useMeetingRoom({
         pc.addTrack(activeAudioTrack, localStreamRef.current);
       }
     } else if (!audioSender && pc.getTransceivers().every((t) => t.receiver.track.kind !== 'audio')) {
-      pc.addTransceiver('audio', { direction: 'recvonly' });
+      pc.addTransceiver('audio', { direction: 'sendrecv' });
     }
 
     if (activeVideoTrack) {
@@ -243,7 +244,7 @@ export function useMeetingRoom({
         pc.addTrack(activeVideoTrack, ownerStream);
       }
     } else if (!videoSender && pc.getTransceivers().every((t) => t.receiver.track.kind !== 'video')) {
-      pc.addTransceiver('video', { direction: 'recvonly' });
+      pc.addTransceiver('video', { direction: 'sendrecv' });
     }
   }, []);
 
@@ -257,6 +258,7 @@ export function useMeetingRoom({
         peer.pc.onicecandidate = null;
         peer.pc.ontrack = null;
         peer.pc.onnegotiationneeded = null;
+        peer.pc.onsignalingstatechange = null;
         peer.pc.onconnectionstatechange = null;
         peer.pc.oniceconnectionstatechange = null;
         peer.pc.close();
@@ -295,6 +297,7 @@ export function useMeetingRoom({
         ignoreOffer: false,
         isPolite,
         initialOfferSent: false,
+        needsRenegotiation: false,
         remoteJoinedAt,
         pendingCandidates: [],
         disconnectTimer: null,
@@ -326,10 +329,14 @@ export function useMeetingRoom({
         }
       };
 
-      pc.onnegotiationneeded = async () => {
-        if (peerState.makingOffer || pc.signalingState !== 'stable') return;
+      const runNegotiation = async () => {
+        if (peerState.makingOffer || pc.signalingState !== 'stable') {
+          peerState.needsRenegotiation = true;
+          return;
+        }
         try {
           peerState.makingOffer = true;
+          peerState.needsRenegotiation = false;
           peerState.initialOfferSent = true;
           const offer = await pc.createOffer({
             offerToReceiveAudio: true,
@@ -347,6 +354,16 @@ export function useMeetingRoom({
           // ignore negotiation race
         } finally {
           peerState.makingOffer = false;
+        }
+      };
+
+      pc.onnegotiationneeded = () => {
+        void runNegotiation();
+      };
+
+      pc.onsignalingstatechange = () => {
+        if (pc.signalingState === 'stable' && peerState.needsRenegotiation && !peerState.makingOffer) {
+          void runNegotiation();
         }
       };
 

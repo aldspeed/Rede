@@ -1,5 +1,5 @@
-import { memo, useEffect, useRef } from 'react';
-import { Hand, MicOff, Monitor, Pin, PinOff } from 'lucide-react';
+import { memo, useEffect, useRef, useState } from 'react';
+import { Hand, MicOff, Monitor, Pin, PinOff, Volume2 } from 'lucide-react';
 import type { Participant } from '../types/meeting';
 import { useAudioLevel } from '../hooks/useAudioLevel';
 import { getInitials } from '../utils/roomCode';
@@ -50,6 +50,7 @@ export const ParticipantTile = memo(function ParticipantTile({
 }: ParticipantTileProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const { isSpeaking, level } = useAudioLevel(stream, participant.isMuted);
+  const [audioBlocked, setAudioBlocked] = useState(false);
 
   const hasVideoTrack = Boolean(
     stream && stream.getVideoTracks().some((t) => t.readyState === 'live' && t.enabled),
@@ -63,7 +64,19 @@ export const ParticipantTile = memo(function ParticipantTile({
       if (el.srcObject !== stream) {
         el.srcObject = stream;
       }
-      void el.play().catch(() => {});
+      el.muted = isLocal;
+      void el
+        .play()
+        .then(() => {
+          setAudioBlocked(false);
+        })
+        .catch(() => {
+          if (!isLocal) {
+            el.muted = true;
+            setAudioBlocked(true);
+            void el.play().catch(() => {});
+          }
+        });
       if (
         !isLocal &&
         audioOutputDeviceId &&
@@ -77,8 +90,28 @@ export const ParticipantTile = memo(function ParticipantTile({
       }
     } else if (el.srcObject !== null) {
       el.srcObject = null;
+      setAudioBlocked(false);
     }
   }, [audioOutputDeviceId, isLocal, stream]);
+
+  useEffect(() => {
+    if (!audioBlocked || isLocal) return;
+    const unlock = () => {
+      const el = videoRef.current;
+      if (!el) return;
+      el.muted = false;
+      void el
+        .play()
+        .then(() => setAudioBlocked(false))
+        .catch(() => {});
+    };
+    window.addEventListener('pointerdown', unlock, { passive: true });
+    window.addEventListener('touchstart', unlock, { passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', unlock);
+      window.removeEventListener('touchstart', unlock);
+    };
+  }, [audioBlocked, isLocal]);
 
   return (
     <div
@@ -116,9 +149,32 @@ export const ParticipantTile = memo(function ParticipantTile({
         </div>
       )}
 
+      {audioBlocked && !isLocal && (
+        <button
+          type="button"
+          onClick={() => {
+            const el = videoRef.current;
+            if (!el) return;
+            el.muted = false;
+            void el
+              .play()
+              .then(() => setAudioBlocked(false))
+              .catch(() => {});
+          }}
+          className="absolute top-3 left-3 z-10 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold shadow cursor-pointer"
+        >
+          <Volume2 className="w-3.5 h-3.5" aria-hidden="true" />
+          <span>Liberar áudio</span>
+        </button>
+      )}
+
       {/* Top Left Hand Raised Indicator */}
       {participant.handRaised && (
-        <div className="absolute top-3 left-3 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-500 text-slate-950 text-xs font-semibold shadow-sm">
+        <div
+          className={`absolute ${
+            audioBlocked && !isLocal ? 'top-11' : 'top-3'
+          } left-3 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-500 text-slate-950 text-xs font-semibold shadow-sm`}
+        >
           <Hand className="w-3.5 h-3.5" aria-hidden="true" />
           <span>Mão levantada</span>
         </div>

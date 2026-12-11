@@ -71,6 +71,7 @@ interface MeetingRoomProps {
   onSwitchFacingMode: () => void;
   onStartScreenShare: () => Promise<MediaStream | null>;
   onStopScreenShare: () => void;
+  mediaError: string | null;
   onLeave: () => void;
 }
 
@@ -97,6 +98,7 @@ export function MeetingRoom({
   onSwitchFacingMode,
   onStartScreenShare,
   onStopScreenShare,
+  mediaError,
   onLeave,
 }: MeetingRoomProps) {
   const [handRaised, setHandRaised] = useState(false);
@@ -404,6 +406,20 @@ export function MeetingRoom({
                   audioOutputDeviceId={selectedAudioOutput}
                 />
               ))}
+            </div>
+          )}
+
+          {/* Missing Mic / Media Error Helper */}
+          {(mediaError || !localStream?.getAudioTracks().some((t) => t.readyState === 'live')) && (
+            <div className="mt-3 mx-auto flex flex-wrap items-center justify-center gap-3 px-4 py-2 rounded-xl bg-amber-500/15 border border-amber-500/35 text-xs text-amber-200">
+              <span>{mediaError || 'Microfone ainda não está conectado neste aparelho.'}</span>
+              <button
+                type="button"
+                onClick={onToggleMute}
+                className="font-semibold text-amber-300 hover:text-amber-100 underline cursor-pointer"
+              >
+                Ativar microfone
+              </button>
             </div>
           )}
 
