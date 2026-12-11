@@ -418,15 +418,17 @@ export function PreJoinLobby({
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    onClick={micPermissionBlocked ? onToggleMute : onRetryMedia}
-                    disabled={isRequestingMic}
+                    onClick={micPermissionBlocked && hasLiveVideo ? onToggleMute : onRetryMedia}
+                    disabled={isRequestingMic || isLoadingMedia}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-900 text-white font-semibold hover:bg-amber-800 disabled:opacity-60 whitespace-nowrap cursor-pointer"
                   >
                     <RefreshCw
-                      className={`w-3.5 h-3.5 ${isRequestingMic ? 'animate-spin' : ''}`}
+                      className={`w-3.5 h-3.5 ${isRequestingMic || isLoadingMedia ? 'animate-spin' : ''}`}
                       aria-hidden="true"
                     />
-                    <span>{isRequestingMic ? 'Verificando...' : 'Tentar novamente'}</span>
+                    <span>
+                      {isRequestingMic || isLoadingMedia ? 'Verificando...' : 'Tentar novamente'}
+                    </span>
                   </button>
                   {micPermissionBlocked && (
                     <button

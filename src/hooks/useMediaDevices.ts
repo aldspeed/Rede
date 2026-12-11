@@ -6,35 +6,72 @@ export interface MediaDeviceLists {
   audioOutputs: MediaDeviceInfo[];
 }
 
+function isMobileDevice(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  return /Android|iPhone|iPad|iPod|Mobi/i.test(navigator.userAgent || '');
+}
+
 function isEmbeddedOrInAppBrowser(): boolean {
   if (typeof window === 'undefined') return false;
   const ua = navigator.userAgent || '';
   const isWebView =
-    /\bwv\b|WebView|FBAN|FBAV|Instagram|WhatsApp|Telegram|Line|GSA\/|TikTok|Snapchat/i.test(ua);
+    /\bwv\b|WebView|FBAN|FBAV|Instagram|WhatsApp|Telegram|Line|GSA\/|TikTok|Snapchat|Crosswalk|Capacitor|Cordova/i.test(
+      ua,
+    );
   const isStandalone =
     window.matchMedia?.('(display-mode: standalone)').matches ||
     Boolean((navigator as unknown as { standalone?: boolean }).standalone);
   const isIframe = window.self !== window.top;
-  return isWebView || isStandalone || isIframe;
+  const isAndroidAppReferrer =
+    typeof document !== 'undefined' && document.referrer.startsWith('android-app://');
+  return isWebView || isStandalone || isIframe || isAndroidAppReferrer;
+}
+
+function isMicrophoneBlockedByPolicy(): boolean {
+  if (typeof document === 'undefined') return false;
+  const doc = document as unknown as {
+    featurePolicy?: { allowsFeature?: (feature: string) => boolean };
+    permissionsPolicy?: { allowsFeature?: (feature: string) => boolean };
+  };
+  const policy = doc.permissionsPolicy || doc.featurePolicy;
+  if (policy && typeof policy.allowsFeature === 'function') {
+    try {
+      return !policy.allowsFeature('microphone');
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 function formatMediaErrorMessage(err: unknown, context: 'both' | 'video' | 'audio'): string {
   const name = err && typeof err === 'object' && 'name' in err ? String((err as { name: string }).name) : '';
   if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+    const policyBlocked = isMicrophoneBlockedByPolicy();
     const inApp = isEmbeddedOrInAppBrowser();
+    const mobile = isMobileDevice();
+
+    if (policyBlocked && (context === 'audio' || context === 'both')) {
+      return 'O acesso ao microfone foi bloqueado por esta janela do aplicativo. Copie o link abaixo e cole diretamente no Chrome ou Safari para usar o áudio.';
+    }
+
+    if (inApp || mobile) {
+      if (context === 'video') {
+        return 'A câmera está bloqueada neste aplicativo ou aparelho. Libere a Câmera nas Configurações do celular (Apps > Permissões) ou copie o link e abra no Chrome/Safari.';
+      }
+      if (context === 'audio') {
+        return 'O microfone está bloqueado neste aplicativo ou aparelho. Vá em Configurações do celular > Apps > Permissões e libere o Microfone, ou copie o link abaixo e cole no Chrome/Safari.';
+      }
+      return 'Câmera e microfone estão bloqueados neste aplicativo ou aparelho. Libere as permissões nas Configurações do celular ou copie o link abaixo e abra no Chrome/Safari.';
+    }
+
     if (context === 'video') {
-      return inApp
-        ? 'O aplicativo bloqueou a câmera. Libere a Câmera nas Configurações do aparelho ou copie o link e abra no Chrome/Safari.'
-        : 'Permissão da câmera bloqueada. Autorize a câmera nas configurações do navegador e toque em Tentar novamente.';
+      return 'Permissão da câmera bloqueada no navegador. Clique no ícone de ajustes ao lado do endereço do site para permitir a câmera e tente novamente.';
     }
     if (context === 'audio') {
-      return inApp
-        ? 'O aplicativo bloqueou o microfone. Libere o Microfone para este aplicativo nas Configurações do aparelho ou copie o link para abrir no Chrome/Safari.'
-        : 'Permissão do microfone bloqueada no navegador. Toque no cadeado/configurações da barra de endereço para liberar o microfone e tente novamente.';
+      return 'Permissão do microfone bloqueada no navegador. Clique no ícone de ajustes ao lado do endereço do site para permitir o microfone e tente novamente.';
     }
-    return inApp
-      ? 'O aplicativo bloqueou câmera e microfone. Libere as permissões nas Configurações do aparelho ou copie o link e abra no Chrome/Safari.'
-      : 'Permissão de câmera/microfone bloqueada. Toque no ícone de cadeado na barra de endereço para liberar o acesso e tente novamente.';
+    return 'Permissão de câmera e microfone bloqueada no navegador. Clique no ícone de ajustes ao lado do endereço do site para liberar e tente novamente.';
   }
   if (name === 'NotReadableError' || name === 'TrackStartError') {
     return 'A câmera ou o microfone está em uso por outro aplicativo. Feche outros apps e toque em Tentar novamente.';
@@ -45,7 +82,7 @@ function formatMediaErrorMessage(err: unknown, context: 'both' | 'video' | 'audi
   if (name === 'SecurityError') {
     return 'O acesso à câmera e ao microfone exige uma conexão segura (HTTPS).';
   }
-  return 'Não foi possível iniciar câmera ou microfone neste dispositivo. Verifique as permissões do navegador.';
+  return 'Não foi possível iniciar câmera ou microfone neste dispositivo. Verifique as permissões nas configurações do aparelho ou navegador.';
 }
 
 async function tryGetUserMedia(constraints: MediaStreamConstraints): Promise<MediaStream | null> {
@@ -367,6 +404,7 @@ export function useMediaDevices() {
 
     // Acquire microphone track independently WITHOUT stopping the active camera first
     if (!currentStream || !hasLiveAudioTrack) {
+      const startedAt = Date.now();
       setIsRequestingMic(true);
       setMicAttemptCount((c) => c + 1);
       try {
@@ -428,6 +466,10 @@ export function useMediaDevices() {
             setMediaError(null);
             return;
           }
+        }
+        const elapsed = Date.now() - startedAt;
+        if (elapsed < 350) {
+          await new Promise((resolve) => window.setTimeout(resolve, 350 - elapsed));
         }
         setMediaError(formatMediaErrorMessage(err, 'audio'));
         return;
