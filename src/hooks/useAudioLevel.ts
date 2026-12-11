@@ -34,9 +34,30 @@ export function useAudioLevel(stream: MediaStream | null, isMuted: boolean): {
     let audioCtx: AudioContext | null = null;
     let source: MediaStreamAudioSourceNode | null = null;
     let analyser: AnalyserNode | null = null;
+    let resumeHandler: (() => void) | null = null;
 
     try {
       audioCtx = new AudioCtx();
+      const tryResume = () => {
+        if (audioCtx && audioCtx.state === 'suspended') {
+          void audioCtx.resume().catch(() => {});
+        }
+      };
+      if (audioCtx.state === 'suspended') {
+        tryResume();
+        resumeHandler = () => {
+          tryResume();
+          if (audioCtx && audioCtx.state === 'running' && resumeHandler) {
+            window.removeEventListener('pointerdown', resumeHandler);
+            window.removeEventListener('touchstart', resumeHandler);
+            window.removeEventListener('keydown', resumeHandler);
+            resumeHandler = null;
+          }
+        };
+        window.addEventListener('pointerdown', resumeHandler, { passive: true });
+        window.addEventListener('touchstart', resumeHandler, { passive: true });
+        window.addEventListener('keydown', resumeHandler, { passive: true });
+      }
       analyser = audioCtx.createAnalyser();
       analyser.fftSize = 128;
       analyser.smoothingTimeConstant = 0.65;
@@ -72,6 +93,11 @@ export function useAudioLevel(stream: MediaStream | null, isMuted: boolean): {
 
     return () => {
       if (intervalId) window.clearInterval(intervalId);
+      if (resumeHandler) {
+        window.removeEventListener('pointerdown', resumeHandler);
+        window.removeEventListener('touchstart', resumeHandler);
+        window.removeEventListener('keydown', resumeHandler);
+      }
       try {
         source?.disconnect();
         analyser?.disconnect();

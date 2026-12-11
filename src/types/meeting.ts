@@ -75,10 +75,12 @@ export type ClientWsMessage =
     }
   | {
       type: 'reaction:send';
+      id?: string;
       emoji: string;
     }
   | {
       type: 'caption:send';
+      id?: string;
       text: string;
       isFinal: boolean;
     }

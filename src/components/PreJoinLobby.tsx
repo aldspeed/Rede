@@ -25,6 +25,7 @@ const MicLevelMeter = memo(function MicLevelMeter({
   isMuted: boolean;
 }) {
   const { level: audioLevel } = useAudioLevel(stream, isMuted);
+  const hasLiveAudio = Boolean(stream?.getAudioTracks().some((t) => t.readyState === 'live'));
 
   return (
     <div className="flex items-center gap-2.5 min-w-0">
@@ -33,14 +34,18 @@ const MicLevelMeter = memo(function MicLevelMeter({
           <span
             key={idx}
             className={`w-1 rounded-full ${
-              !isMuted && audioLevel >= threshold ? 'bg-blue-400' : 'bg-white/25'
+              hasLiveAudio && !isMuted && audioLevel >= threshold ? 'bg-blue-400' : 'bg-white/25'
             }`}
             style={{ height: `${(idx + 1) * 4}px` }}
           />
         ))}
       </div>
       <span className="text-xs text-slate-200 truncate">
-        {isMuted ? 'Microfone desativado' : 'Microfone ativo'}
+        {!hasLiveAudio
+          ? 'Microfone indisponível — toque para ativar'
+          : isMuted
+            ? 'Microfone desativado'
+            : 'Microfone ativo'}
       </span>
     </div>
   );

@@ -178,10 +178,11 @@ function handleClientAction(room: ServerRoom, sender: ConnectedClient, msg: Clie
   if (msg.type === 'reaction:send') {
     const emoji = sanitizeText(msg.emoji, 12);
     if (!emoji) return;
+    const reactionId = sanitizeText(msg.id, 64) || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     broadcastToRoom(room, {
       type: 'reaction:event',
       reaction: {
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        id: reactionId,
         senderId: sender.participant.id,
         senderName: sender.participant.name,
         emoji,
@@ -194,10 +195,11 @@ function handleClientAction(room: ServerRoom, sender: ConnectedClient, msg: Clie
   if (msg.type === 'caption:send') {
     const text = sanitizeText(msg.text, 300);
     if (!text) return;
+    const captionId = sanitizeText(msg.id, 64) || `${sender.participant.id}-${Date.now()}`;
     broadcastToRoom(room, {
       type: 'caption:event',
       caption: {
-        id: `${sender.participant.id}-${Date.now()}`,
+        id: captionId,
         senderId: sender.participant.id,
         senderName: sender.participant.name,
         text,
