@@ -42,33 +42,48 @@ export function getInitials(name: string): string {
   return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
 }
 
+export function normalizeCanonicalRoomCode(raw: string): string {
+  const compact = raw
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, '-')
+    .replace(/[^a-z0-9-]/g, '')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '');
+
+  const alnumOnly = compact.replace(/-/g, '');
+  if (!compact.includes('-') && alnumOnly.length === 10) {
+    return `${alnumOnly.slice(0, 3)}-${alnumOnly.slice(3, 7)}-${alnumOnly.slice(7, 10)}`;
+  }
+  return compact.slice(0, 36);
+}
+
 export function parseRoomInput(input: string): string | null {
   const trimmed = input.trim();
   if (!trimmed) return null;
 
-  // Check if user pasted a URL with ?sala= or path segment
   try {
     if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
       const url = new URL(trimmed);
       const fromQuery = url.searchParams.get('sala') || url.searchParams.get('room');
       if (fromQuery) {
-        const cleaned = fromQuery.toLowerCase().replace(/[^a-z0-9-]/g, '');
-        return cleaned.length >= 3 ? cleaned.slice(0, 36) : null;
+        const cleaned = normalizeCanonicalRoomCode(fromQuery);
+        return cleaned.length >= 3 ? cleaned : null;
       }
       const segments = url.pathname.split('/').filter(Boolean);
       const last = segments[segments.length - 1];
       if (last) {
-        const cleaned = last.toLowerCase().replace(/[^a-z0-9-]/g, '');
-        return cleaned.length >= 3 ? cleaned.slice(0, 36) : null;
+        const cleaned = normalizeCanonicalRoomCode(last);
+        return cleaned.length >= 3 ? cleaned : null;
       }
     }
   } catch {
     // Fallback to raw parsing
   }
 
-  const cleaned = trimmed.toLowerCase().replace(/[^a-z0-9-]/g, '');
+  const cleaned = normalizeCanonicalRoomCode(trimmed);
   if (cleaned.length < 3) return null;
-  return cleaned.slice(0, 36);
+  return cleaned;
 }
 
 export function buildShareUrl(roomCode: string): string {

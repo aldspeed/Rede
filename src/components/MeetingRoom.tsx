@@ -15,6 +15,7 @@ import {
   PhoneOff,
   Settings,
   Smile,
+  SwitchCamera,
   Users,
   Video,
   VideoOff,
@@ -67,6 +68,7 @@ interface MeetingRoomProps {
   onSelectAudioOutput: (id: string) => void;
   onToggleMute: () => void;
   onToggleCamera: () => void;
+  onSwitchFacingMode: () => void;
   onStartScreenShare: () => Promise<MediaStream | null>;
   onStopScreenShare: () => void;
   onLeave: () => void;
@@ -92,6 +94,7 @@ export function MeetingRoom({
   onSelectAudioOutput,
   onToggleMute,
   onToggleCamera,
+  onSwitchFacingMode,
   onStartScreenShare,
   onStopScreenShare,
   onLeave,
@@ -286,6 +289,11 @@ export function MeetingRoom({
             ·
           </span>
           <span className="font-mono text-xs text-slate-300 truncate">{roomCode}</span>
+          {connectionState === 'connecting' && (
+            <span className="text-xs text-slate-400 font-medium whitespace-nowrap">
+              Conectando...
+            </span>
+          )}
           {connectionState === 'reconnecting' && (
             <span className="text-xs text-amber-400 font-medium whitespace-nowrap">
               Reconectando...
@@ -609,6 +617,16 @@ export function MeetingRoom({
             }`}
           >
             <Captions className="w-5 h-5" />
+          </button>
+
+          <button
+            type="button"
+            onClick={onSwitchFacingMode}
+            aria-label="Alternar câmera frontal e traseira"
+            title="Alternar câmera frontal/traseira"
+            className="flex sm:hidden w-11 h-11 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-100 items-center justify-center transition-colors cursor-pointer"
+          >
+            <SwitchCamera className="w-5 h-5" />
           </button>
 
           <button

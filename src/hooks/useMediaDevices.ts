@@ -6,12 +6,33 @@ export interface MediaDeviceLists {
   audioOutputs: MediaDeviceInfo[];
 }
 
+function formatMediaErrorMessage(err: unknown, context: 'both' | 'video' | 'audio'): string {
+  const name = err && typeof err === 'object' && 'name' in err ? String((err as { name: string }).name) : '';
+  if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+    if (context === 'video') {
+      return 'Permissão da câmera bloqueada. Autorize a câmera nas configurações do navegador e toque em Tentar novamente.';
+    }
+    return 'Permissão de câmera/microfone bloqueada. Toque no ícone de cadeado na barra de endereço para liberar o acesso e tente novamente.';
+  }
+  if (name === 'NotReadableError' || name === 'TrackStartError') {
+    return 'A câmera ou o microfone está em uso por outro aplicativo. Feche outros apps e toque em Tentar novamente.';
+  }
+  if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+    return 'Nenhuma câmera ou microfone disponível foi encontrado neste dispositivo.';
+  }
+  if (name === 'SecurityError') {
+    return 'O acesso à câmera exige uma conexão segura (HTTPS).';
+  }
+  return 'Não foi possível iniciar câmera ou microfone neste dispositivo. Verifique as permissões do navegador.';
+}
+
 export function useMediaDevices() {
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
   const [screenStream, setScreenStream] = useState<MediaStream | null>(null);
   const [isMuted, setIsMuted] = useState(false);
   const [isCameraOff, setIsCameraOff] = useState(false);
   const [isMirrorEnabled, setIsMirrorEnabled] = useState(true);
+  const [facingMode, setFacingMode] = useState<'user' | 'environment'>('user');
   const [mediaError, setMediaError] = useState<string | null>(null);
   const [isLoadingMedia, setIsLoadingMedia] = useState(false);
 
@@ -26,12 +47,10 @@ export function useMediaDevices() {
 
   const localStreamRef = useRef<MediaStream | null>(null);
   const screenStreamRef = useRef<MediaStream | null>(null);
-  const isMutedRef = useRef(isMuted);
-  const isCameraOffRef = useRef(isCameraOff);
+  const facingModeRef = useRef<'user' | 'environment'>('user');
   const isInitializingRef = useRef(false);
 
-  isMutedRef.current = isMuted;
-  isCameraOffRef.current = isCameraOff;
+  facingModeRef.current = facingMode;
 
   const refreshDevices = useCallback(async () => {
     if (!navigator.mediaDevices?.enumerateDevices) return;
@@ -67,8 +86,22 @@ export function useMediaDevices() {
   }, []);
 
   const initLocalMedia = useCallback(
-    async (opts?: { audioDeviceId?: string; videoDeviceId?: string }) => {
+    async (opts?: {
+      audioDeviceId?: string;
+      videoDeviceId?: string;
+      preferredFacingMode?: 'user' | 'environment';
+      preserveMuteState?: boolean;
+      preserveCameraState?: boolean;
+    }) => {
       if (isInitializingRef.current) return localStreamRef.current;
+
+      if (!window.isSecureContext && window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1') {
+        setMediaError('Para abrir a câmera no celular, acesse o link usando HTTPS.');
+        setIsCameraOff(true);
+        setIsMuted(true);
+        return null;
+      }
+
       if (!navigator.mediaDevices?.getUserMedia) {
         setMediaError('Este navegador não oferece suporte à captura de câmera e microfone.');
         setIsCameraOff(true);
@@ -80,46 +113,105 @@ export function useMediaDevices() {
       setIsLoadingMedia(true);
       setMediaError(null);
 
+      const targetFacing = opts?.preferredFacingMode || facingModeRef.current;
       const audioConstraint: MediaTrackConstraints | boolean = opts?.audioDeviceId
         ? { deviceId: { exact: opts.audioDeviceId }, echoCancellation: true, noiseSuppression: true }
         : { echoCancellation: true, noiseSuppression: true };
 
       const videoConstraint: MediaTrackConstraints | boolean = opts?.videoDeviceId
         ? { deviceId: { exact: opts.videoDeviceId }, width: { ideal: 1280 }, height: { ideal: 720 } }
-        : { width: { ideal: 1280 }, height: { ideal: 720 } };
+        : { facingMode: { ideal: targetFacing }, width: { ideal: 1280 }, height: { ideal: 720 } };
 
       let stream: MediaStream | null = null;
+      let lastError: unknown = null;
 
+      // Stop previous tracks BEFORE opening new ones — crucial on Android/iOS where opening a second camera lock fails!
+      stopLocalMedia();
+
+      // Attempt 1: Ideal constraints
       try {
         stream = await navigator.mediaDevices.getUserMedia({
           audio: audioConstraint,
           video: videoConstraint,
         });
-      } catch {
+      } catch (err1) {
+        lastError = err1;
+        // Attempt 2: Relaxed generic constraints (handles mobile OverconstrainedError)
         try {
           stream = await navigator.mediaDevices.getUserMedia({
-            audio: audioConstraint,
-            video: false,
+            audio: true,
+            video: { facingMode: targetFacing },
           });
-          setIsCameraOff(true);
-          setMediaError('Câmera indisponível ou sem permissão. Áudio conectado.');
-        } catch {
-          setIsCameraOff(true);
-          setIsMuted(true);
-          setMediaError(
-            'Não foi possível acessar câmera ou microfone. Você ainda pode participar como ouvinte e usar o chat.',
-          );
+        } catch (err2) {
+          lastError = err2;
+          // Attempt 3: Bare minimum audio+video
+          try {
+            stream = await navigator.mediaDevices.getUserMedia({
+              audio: true,
+              video: true,
+            });
+          } catch (err3) {
+            lastError = err3;
+            // Attempt 4: Video-only (in case mic permission was denied or mic busy)
+            try {
+              stream = await navigator.mediaDevices.getUserMedia({
+                audio: false,
+                video: { facingMode: targetFacing },
+              });
+              setIsMuted(true);
+              setMediaError('Câmera conectada, mas o microfone não pôde ser acessado.');
+            } catch {
+              try {
+                stream = await navigator.mediaDevices.getUserMedia({
+                  audio: false,
+                  video: true,
+                });
+                setIsMuted(true);
+                setMediaError('Câmera conectada, mas o microfone não pôde ser acessado.');
+              } catch (errVideo) {
+                // Attempt 5: Audio-only fallback
+                try {
+                  stream = await navigator.mediaDevices.getUserMedia({
+                    audio: true,
+                    video: false,
+                  });
+                  setIsCameraOff(true);
+                  setMediaError(formatMediaErrorMessage(errVideo, 'video'));
+                } catch (errAudio) {
+                  lastError = errAudio;
+                  setIsCameraOff(true);
+                  setIsMuted(true);
+                  setMediaError(formatMediaErrorMessage(lastError, 'both'));
+                }
+              }
+            }
+          }
         }
       }
 
       if (stream) {
-        stopLocalMedia();
+        const hasAudio = stream.getAudioTracks().length > 0;
+        const hasVideo = stream.getVideoTracks().length > 0;
+
+        if (hasAudio && !opts?.preserveMuteState) {
+          setIsMuted(false);
+        } else if (!hasAudio) {
+          setIsMuted(true);
+        }
+
+        if (hasVideo && !opts?.preserveCameraState) {
+          setIsCameraOff(false);
+        } else if (!hasVideo) {
+          setIsCameraOff(true);
+        }
+
         stream.getAudioTracks().forEach((t) => {
-          t.enabled = !isMutedRef.current;
+          t.enabled = opts?.preserveMuteState ? !isMuted : true;
         });
         stream.getVideoTracks().forEach((t) => {
-          t.enabled = !isCameraOffRef.current;
+          t.enabled = opts?.preserveCameraState ? !isCameraOff : true;
         });
+
         localStreamRef.current = stream;
         setLocalStream(stream);
       }
@@ -129,51 +221,66 @@ export function useMediaDevices() {
       setIsLoadingMedia(false);
       return stream;
     },
-    [refreshDevices, stopLocalMedia],
+    [isCameraOff, isMuted, refreshDevices, stopLocalMedia],
   );
 
-  const toggleMute = useCallback(() => {
-    setIsMuted((prev) => {
-      const next = !prev;
-      if (localStreamRef.current) {
-        localStreamRef.current.getAudioTracks().forEach((t) => {
-          t.enabled = !next;
-        });
-      }
-      return next;
-    });
-  }, []);
-
-  const toggleCamera = useCallback(async () => {
-    if (!localStreamRef.current) {
+  const toggleMute = useCallback(async () => {
+    if (!localStreamRef.current || localStreamRef.current.getAudioTracks().length === 0) {
       const s = await initLocalMedia({
         audioDeviceId: selectedAudioInput || undefined,
         videoDeviceId: selectedVideoInput || undefined,
+        preserveCameraState: true,
       });
-      if (s && s.getVideoTracks().length > 0) {
-        setIsCameraOff(false);
+      if (s && s.getAudioTracks().length > 0) {
+        setIsMuted(false);
       }
       return;
     }
 
-    const videoTracks = localStreamRef.current.getVideoTracks();
-    if (videoTracks.length === 0) {
+    setIsMuted((prev) => {
+      const next = !prev;
+      localStreamRef.current?.getAudioTracks().forEach((t) => {
+        t.enabled = !next;
+      });
+      return next;
+    });
+  }, [initLocalMedia, selectedAudioInput, selectedVideoInput]);
+
+  const toggleCamera = useCallback(async () => {
+    const currentStream = localStreamRef.current;
+    const videoTracks = currentStream?.getVideoTracks() || [];
+    const hasLiveVideoTrack = videoTracks.some((t) => t.readyState === 'live');
+
+    if (!currentStream || !hasLiveVideoTrack) {
       try {
-        const extra = await navigator.mediaDevices.getUserMedia({
+        const videoOnly = await navigator.mediaDevices.getUserMedia({
           video: selectedVideoInput
             ? { deviceId: { exact: selectedVideoInput }, width: { ideal: 1280 }, height: { ideal: 720 } }
-            : { width: { ideal: 1280 }, height: { ideal: 720 } },
+            : { facingMode: facingModeRef.current },
         });
-        const newTrack = extra.getVideoTracks()[0];
-        if (newTrack) {
-          localStreamRef.current.addTrack(newTrack);
-          setLocalStream(new MediaStream(localStreamRef.current.getTracks()));
+        const newVideoTrack = videoOnly.getVideoTracks()[0];
+        if (newVideoTrack) {
+          if (currentStream) {
+            // Remove ended video tracks and attach fresh one
+            currentStream.getVideoTracks().forEach((t) => {
+              currentStream.removeTrack(t);
+              t.stop();
+            });
+            currentStream.addTrack(newVideoTrack);
+            const refreshed = new MediaStream(currentStream.getTracks());
+            localStreamRef.current = refreshed;
+            setLocalStream(refreshed);
+          } else {
+            localStreamRef.current = videoOnly;
+            setLocalStream(videoOnly);
+          }
           setIsCameraOff(false);
           setMediaError(null);
+          await refreshDevices();
           return;
         }
-      } catch {
-        setMediaError('Nenhuma câmera disponível ou permissão negada.');
+      } catch (err) {
+        setMediaError(formatMediaErrorMessage(err, 'video'));
         return;
       }
     }
@@ -185,7 +292,20 @@ export function useMediaDevices() {
       });
       return next;
     });
-  }, [initLocalMedia, selectedAudioInput, selectedVideoInput]);
+  }, [refreshDevices, selectedVideoInput]);
+
+  const switchFacingMode = useCallback(async () => {
+    const nextFacing: 'user' | 'environment' =
+      facingModeRef.current === 'user' ? 'environment' : 'user';
+    setFacingMode(nextFacing);
+    setIsMirrorEnabled(nextFacing === 'user');
+    setSelectedVideoInput('');
+    await initLocalMedia({
+      audioDeviceId: selectedAudioInput || undefined,
+      preferredFacingMode: nextFacing,
+      preserveMuteState: true,
+    });
+  }, [initLocalMedia, selectedAudioInput]);
 
   const startScreenShare = useCallback(async (): Promise<MediaStream | null> => {
     if (!navigator.mediaDevices?.getDisplayMedia) {
@@ -252,6 +372,8 @@ export function useMediaDevices() {
     isCameraOff,
     isMirrorEnabled,
     setIsMirrorEnabled,
+    facingMode,
+    switchFacingMode,
     mediaError,
     isLoadingMedia,
     devices,

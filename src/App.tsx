@@ -51,6 +51,7 @@ export default function App() {
     isCameraOff,
     isMirrorEnabled,
     setIsMirrorEnabled,
+    switchFacingMode,
     mediaError,
     isLoadingMedia,
     devices,
@@ -192,9 +193,14 @@ export default function App() {
         devices={devices}
         selectedAudioInput={selectedAudioInput}
         selectedVideoInput={selectedVideoInput}
-        onToggleMute={toggleMute}
+        onToggleMute={() => {
+          void toggleMute();
+        }}
         onToggleCamera={() => {
           void toggleCamera();
+        }}
+        onSwitchFacingMode={() => {
+          void switchFacingMode();
         }}
         onSelectAudioInput={(id) => {
           void changeAudioInput(id);
@@ -291,9 +297,14 @@ export default function App() {
         void changeVideoInput(id);
       }}
       onSelectAudioOutput={setSelectedAudioOutput}
-      onToggleMute={toggleMute}
+      onToggleMute={() => {
+        void toggleMute();
+      }}
       onToggleCamera={() => {
         void toggleCamera();
+      }}
+      onSwitchFacingMode={() => {
+        void switchFacingMode();
       }}
       onStartScreenShare={startScreenShare}
       onStopScreenShare={stopScreenShare}

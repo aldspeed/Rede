@@ -63,6 +63,7 @@ export const ParticipantTile = memo(function ParticipantTile({
       if (el.srcObject !== stream) {
         el.srcObject = stream;
       }
+      void el.play().catch(() => {});
       if (
         !isLocal &&
         audioOutputDeviceId &&

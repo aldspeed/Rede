@@ -6,6 +6,7 @@ import {
   Mic,
   MicOff,
   RefreshCw,
+  SwitchCamera,
   Video,
   VideoOff,
   Users,
@@ -61,6 +62,7 @@ interface PreJoinLobbyProps {
   selectedVideoInput: string;
   onToggleMute: () => void;
   onToggleCamera: () => void;
+  onSwitchFacingMode: () => void;
   onSelectAudioInput: (deviceId: string) => void;
   onSelectVideoInput: (deviceId: string) => void;
   onRetryMedia: () => void;
@@ -84,6 +86,7 @@ export function PreJoinLobby({
   selectedVideoInput,
   onToggleMute,
   onToggleCamera,
+  onSwitchFacingMode,
   onSelectAudioInput,
   onSelectVideoInput,
   onRetryMedia,
@@ -102,6 +105,7 @@ export function PreJoinLobby({
       if (el.srcObject !== localStream) {
         el.srcObject = localStream;
       }
+      void el.play().catch(() => {});
     } else if (el.srcObject !== null) {
       el.srcObject = null;
     }
@@ -206,15 +210,17 @@ export function PreJoinLobby({
           {/* Video Preview & Device Selectors */}
           <div className="lg:col-span-7 flex flex-col gap-4">
             <div className="relative aspect-video w-full rounded-2xl overflow-hidden bg-slate-900 border border-slate-800">
-              {hasLiveVideo ? (
-                <video
-                  ref={videoRef}
-                  autoPlay
-                  playsInline
-                  muted
-                  className={`w-full h-full object-cover ${isMirrorEnabled ? '-scale-x-100' : ''}`}
-                />
-              ) : (
+              <video
+                ref={videoRef}
+                autoPlay
+                playsInline
+                muted
+                className={`w-full h-full object-cover ${isMirrorEnabled ? '-scale-x-100' : ''} ${
+                  hasLiveVideo ? 'opacity-100' : 'opacity-0 pointer-events-none absolute inset-0'
+                }`}
+              />
+
+              {!hasLiveVideo && (
                 <div className="w-full h-full flex flex-col items-center justify-center p-6 text-center bg-slate-900">
                   <div
                     className="w-20 h-20 rounded-full flex items-center justify-center text-white font-display text-2xl font-bold mb-3"
@@ -264,6 +270,16 @@ export function PreJoinLobby({
                     ) : (
                       <Video className="w-5 h-5" />
                     )}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={onSwitchFacingMode}
+                    aria-label="Alternar câmera frontal e traseira"
+                    title="Alternar câmera frontal/traseira"
+                    className="w-11 h-11 rounded-full flex items-center justify-center bg-slate-800/90 hover:bg-slate-700 text-white border border-white/15 transition-colors cursor-pointer"
+                  >
+                    <SwitchCamera className="w-5 h-5" />
                   </button>
                 </div>
               </div>
