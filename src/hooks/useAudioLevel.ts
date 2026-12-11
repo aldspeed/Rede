@@ -1,5 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 
+const IS_MOBILE_BROWSER =
+  typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod|Mobi/i.test(navigator.userAgent);
+
 export function useAudioLevel(stream: MediaStream | null, isMuted: boolean): {
   level: number;
   isSpeaking: boolean;
@@ -21,6 +24,16 @@ export function useAudioLevel(stream: MediaStream | null, isMuted: boolean): {
       if (lastQuantizedRef.current !== 0) {
         lastQuantizedRef.current = 0;
         setQuantizedLevel(0);
+      }
+      return;
+    }
+
+    // Avoid attaching Web Audio AudioContext to live MediaStreamTracks on mobile browsers,
+    // which can disrupt hardware AEC/AudioRecord sessions during WebRTC calls.
+    if (IS_MOBILE_BROWSER) {
+      if (lastQuantizedRef.current !== 0.5) {
+        lastQuantizedRef.current = 0.5;
+        setQuantizedLevel(0.5);
       }
       return;
     }
@@ -112,6 +125,6 @@ export function useAudioLevel(stream: MediaStream | null, isMuted: boolean): {
 
   return {
     level: quantizedLevel,
-    isSpeaking: !isMuted && quantizedLevel >= 0.25,
+    isSpeaking: !IS_MOBILE_BROWSER && !isMuted && quantizedLevel >= 0.25,
   };
 }

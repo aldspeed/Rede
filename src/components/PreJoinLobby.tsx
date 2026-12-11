@@ -1,4 +1,5 @@
 import { memo, useEffect, useRef, useState } from 'react';
+import mqtt from 'mqtt';
 import {
   ArrowLeft,
   Check,
@@ -118,16 +119,93 @@ export function PreJoinLobby({
 
   useEffect(() => {
     let active = true;
+    const mqttPeers = new Map<string, { id: string; name: string; avatarColor: string; lastSeen: number }>();
+    let serverPeers: Array<{ id: string; name: string; avatarColor: string }> = [];
+
+    const updateMergedSummary = () => {
+      if (!active) return;
+      const now = Date.now();
+      const map = new Map<string, { id: string; name: string; avatarColor: string }>();
+      for (const p of serverPeers) map.set(p.id, p);
+      for (const [id, entry] of mqttPeers.entries()) {
+        if (now - entry.lastSeen > 15000) {
+          mqttPeers.delete(id);
+        } else {
+          map.set(id, { id: entry.id, name: entry.name, avatarColor: entry.avatarColor });
+        }
+      }
+      const list = Array.from(map.values());
+      setRoomSummary({
+        roomCode,
+        exists: list.length > 0,
+        participantCount: list.length,
+        participants: list,
+      });
+    };
+
     const fetchSummary = async () => {
       try {
         const res = await fetch(`/api/rooms/${encodeURIComponent(roomCode)}`);
-        if (!res.ok) return;
+        const contentType = res.headers.get('content-type') || '';
+        if (!res.ok || !contentType.includes('application/json')) return;
         const data = (await res.json()) as RoomSummary;
-        if (active) setRoomSummary(data);
+        if (active) {
+          serverPeers = data.participants || [];
+          updateMergedSummary();
+        }
       } catch {
         // ignore network hiccup
       }
     };
+
+    const cleanRoom = roomCode.toLowerCase().replace(/[^a-z0-9]/g, '');
+    const roomTopic = `rda-discipulos/v1-6735871d/cli/${cleanRoom}`;
+    const peekerId = `lobby-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const client = mqtt.connect('wss://broker.emqx.io:8084/mqtt', {
+      clientId: `rda-lby-${Math.random().toString(36).slice(2, 9)}`,
+      clean: true,
+      connectTimeout: 5000,
+      reconnectPeriod: 3000,
+    });
+
+    client.on('connect', () => {
+      if (!active) return;
+      client.subscribe(roomTopic, { qos: 0 }, () => {
+        if (active && client.connected) {
+          client.publish(roomTopic, JSON.stringify({ kind: 'lobby:peek', senderId: peekerId }), { qos: 0 });
+        }
+      });
+    });
+
+    client.on('message', (_topic, payload) => {
+      if (!active) return;
+      try {
+        const pkt = JSON.parse(payload.toString()) as {
+          kind?: string;
+          targetId?: string;
+          participantId?: string;
+          participant?: { id: string; name: string; avatarColor: string };
+        };
+        if (
+          (pkt.kind === 'presence:reply' && (!pkt.targetId || pkt.targetId === peekerId) && pkt.participant) ||
+          ((pkt.kind === 'hello' || pkt.kind === 'heartbeat' || pkt.kind === 'participant:updated') && pkt.participant)
+        ) {
+          mqttPeers.set(pkt.participant.id, {
+            id: pkt.participant.id,
+            name: pkt.participant.name,
+            avatarColor: pkt.participant.avatarColor,
+            lastSeen: Date.now(),
+          });
+          updateMergedSummary();
+        } else if (pkt.kind === 'participant:left' && pkt.participantId) {
+          mqttPeers.delete(pkt.participantId);
+          updateMergedSummary();
+        }
+      } catch {
+        // ignore
+      }
+    });
+
     void fetchSummary();
     const quickFollowUp = window.setTimeout(fetchSummary, 600);
     const interval = window.setInterval(fetchSummary, 3000);
@@ -135,6 +213,11 @@ export function PreJoinLobby({
       active = false;
       window.clearTimeout(quickFollowUp);
       window.clearInterval(interval);
+      try {
+        client.end(true);
+      } catch {
+        // ignore
+      }
     };
   }, [roomCode]);
 

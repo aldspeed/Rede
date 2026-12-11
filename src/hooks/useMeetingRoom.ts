@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import mqtt, { type MqttClient } from 'mqtt';
 import type {
   CaptionEvent,
   ChatMessage,
@@ -18,6 +19,14 @@ const ICE_SERVERS: RTCConfiguration = {
   iceCandidatePoolSize: 4,
 };
 
+const BROWSER_MQTT_BROKERS = [
+  'wss://broker.emqx.io:8084/mqtt',
+  'wss://broker.hivemq.com:8884/mqtt',
+];
+
+const MQTT_TOPIC_PREFIX = 'rda-discipulos/v1-6735871d/cli';
+const MQTT_PEER_TTL_MS = 15000;
+
 interface PeerState {
   pc: RTCPeerConnection;
   makingOffer: boolean;
@@ -28,6 +37,63 @@ interface PeerState {
   pendingCandidates: RTCIceCandidateInit[];
   disconnectTimer: number | null;
 }
+
+type BrowserBusPacket =
+  | {
+      kind: 'hello';
+      senderId: string;
+      participant: Participant;
+    }
+  | {
+      kind: 'lobby:peek';
+      senderId: string;
+    }
+  | {
+      kind: 'presence:reply';
+      senderId: string;
+      targetId?: string;
+      participant: Participant;
+      messages: ChatMessage[];
+    }
+  | {
+      kind: 'heartbeat';
+      senderId: string;
+      participant: Participant;
+    }
+  | {
+      kind: 'participant:updated';
+      senderId: string;
+      participant: Participant;
+    }
+  | {
+      kind: 'participant:left';
+      senderId: string;
+      participantId: string;
+    }
+  | {
+      kind: 'chat:message';
+      senderId: string;
+      message: ChatMessage;
+    }
+  | {
+      kind: 'reaction:event';
+      senderId: string;
+      reaction: ReactionEvent;
+    }
+  | {
+      kind: 'caption:event';
+      senderId: string;
+      caption: CaptionEvent;
+    }
+  | {
+      kind: 'rtc:signal';
+      fromId: string;
+      targetId: string;
+      payload:
+        | { type: 'webrtc:offer'; sdp: RTCSessionDescriptionInit }
+        | { type: 'webrtc:answer'; sdp: RTCSessionDescriptionInit }
+        | { type: 'webrtc:ice-candidate'; candidate: RTCIceCandidateInit };
+    };
 
 interface UseMeetingRoomOptions {
   roomCode: string;
@@ -77,15 +143,47 @@ export function useMeetingRoom({
   const screenStreamRef = useRef<MediaStream | null>(screenStream);
   const mediaFlagsRef = useRef({ isMuted, isCameraOff, handRaised });
   const identityRef = useRef({ displayName, avatarColor });
+  const joinedAtRef = useRef<number>(Date.now());
   const pendingHttpEventsRef = useRef<ClientWsMessage[]>([]);
   const reconnectTimerRef = useRef<number | null>(null);
   const isUnmountedRef = useRef(false);
   const seenEventIdsRef = useRef<Set<string>>(new Set());
 
+  // Multi-transport participant & connection state
+  const serverParticipantsRef = useRef<Map<string, Participant>>(new Map());
+  const mqttParticipantsRef = useRef<Map<string, { participant: Participant; lastSeenAt: number }>>(new Map());
+  const messagesRef = useRef<ChatMessage[]>([]);
+  const wsConnectedRef = useRef(false);
+  const httpConnectedRef = useRef(false);
+  const mqttConnectedRef = useRef(false);
+  const mqttPublishSignalRef = useRef<(msg: ClientWsMessage) => void>(() => {});
+
   localStreamRef.current = localStream;
   screenStreamRef.current = screenStream;
   mediaFlagsRef.current = { isMuted, isCameraOff, handRaised };
   identityRef.current = { displayName, avatarColor };
+
+  const syncConnectionBadge = useCallback(() => {
+    if (wsConnectedRef.current || httpConnectedRef.current || mqttConnectedRef.current) {
+      setConnectionState('connected');
+      setServerError(null);
+    } else {
+      setConnectionState('reconnecting');
+    }
+  }, []);
+
+  const buildSelfParticipant = useCallback((): Participant => {
+    return {
+      id: participantId,
+      name: identityRef.current.displayName || 'Convidado',
+      isMuted: mediaFlagsRef.current.isMuted,
+      isCameraOff: mediaFlagsRef.current.isCameraOff,
+      isScreenSharing: Boolean(screenStreamRef.current),
+      handRaised: mediaFlagsRef.current.handRaised,
+      joinedAt: joinedAtRef.current,
+      avatarColor: identityRef.current.avatarColor,
+    };
+  }, [participantId]);
 
   const markEventSeen = useCallback((key: string): boolean => {
     if (seenEventIdsRef.current.has(key)) return false;
@@ -98,6 +196,10 @@ export function useMeetingRoom({
   }, []);
 
   const sendSignal = useCallback((msg: ClientWsMessage) => {
+    // 1. Direct browser-to-browser MQTT signaling (works across ais-dev, ais-pre, and mobile 4G)
+    mqttPublishSignalRef.current(msg);
+
+    // 2. Server.ts WebSocket or HTTP fallback
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify(msg));
       return;
@@ -279,6 +381,67 @@ export function useMeetingRoom({
     [attachLocalTracksToPeer, closePeer, participantId, sendSignal],
   );
 
+  const reconcileParticipantsRef = useRef<() => Promise<void>>(async () => {});
+  reconcileParticipantsRef.current = async () => {
+    const mergedMap = new Map<string, Participant>();
+    for (const p of serverParticipantsRef.current.values()) {
+      mergedMap.set(p.id, p);
+    }
+    for (const entry of mqttParticipantsRef.current.values()) {
+      const existing = mergedMap.get(entry.participant.id);
+      mergedMap.set(
+        entry.participant.id,
+        existing ? { ...existing, ...entry.participant } : entry.participant,
+      );
+    }
+    // Local participant flags are always authoritative
+    mergedMap.set(participantId, buildSelfParticipant());
+
+    const mergedList = Array.from(mergedMap.values()).sort(
+      (a, b) => a.joinedAt - b.joinedAt || a.id.localeCompare(b.id),
+    );
+    setParticipants(mergedList);
+
+    for (const existingPeerId of Array.from(peersRef.current.keys())) {
+      if (!mergedMap.has(existingPeerId)) {
+        closePeer(existingPeerId);
+      }
+    }
+
+    for (const p of mergedList) {
+      if (p.id === participantId) continue;
+      const peer = getOrCreatePeer(p.id, p.joinedAt);
+      if (
+        participantId > p.id &&
+        !peer.initialOfferSent &&
+        !peer.pc.remoteDescription &&
+        peer.pc.signalingState === 'stable' &&
+        !peer.makingOffer
+      ) {
+        try {
+          peer.makingOffer = true;
+          peer.initialOfferSent = true;
+          const offer = await peer.pc.createOffer({
+            offerToReceiveAudio: true,
+            offerToReceiveVideo: true,
+          });
+          await peer.pc.setLocalDescription(offer);
+          if (peer.pc.localDescription) {
+            sendSignal({
+              type: 'webrtc:offer',
+              targetId: p.id,
+              sdp: serializeSdp(peer.pc.localDescription),
+            });
+          }
+        } catch {
+          // ignore
+        } finally {
+          peer.makingOffer = false;
+        }
+      }
+    }
+  };
+
   // Sync localStream / screenStream updates across existing peers
   useEffect(() => {
     if (!enabled) return;
@@ -313,7 +476,7 @@ export function useMeetingRoom({
     }
   }, [enabled, localStream, screenStream]);
 
-  // Sync media flags (mute, camera off, screen sharing, hand raised) to server
+  // Sync media flags (mute, camera off, screen sharing, hand raised) across transports
   useEffect(() => {
     if (!enabled) return;
     sendSignal({
@@ -323,128 +486,59 @@ export function useMeetingRoom({
       isScreenSharing: Boolean(screenStream),
       handRaised,
     });
+    void reconcileParticipantsRef.current();
   }, [enabled, handRaised, isCameraOff, isMuted, screenStream, sendSignal]);
 
-  // Handle incoming server messages (shared between WebSocket and HTTP sync fallback)
+  // Handle incoming server or browser-MQTT events uniformly
   const handleServerEventRef = useRef<(msg: ServerWsMessage) => Promise<void>>(async () => {});
   handleServerEventRef.current = async (msg: ServerWsMessage) => {
     if (msg.type === 'room:state') {
-      setParticipants(msg.participants);
-      setMessages((prev) => {
-        if (msg.messages.length === 0) return prev;
-        const byId = new Map(prev.map((m) => [m.id, m]));
-        let changed = false;
-        for (const m of msg.messages) {
-          if (!byId.has(m.id)) {
-            byId.set(m.id, m);
-            changed = true;
-          }
-        }
-        return changed
-          ? Array.from(byId.values()).sort((a, b) => a.timestamp - b.timestamp)
-          : prev;
-      });
-
-      const activeIds = new Set(msg.participants.map((p) => p.id));
-      for (const existingPeerId of Array.from(peersRef.current.keys())) {
-        if (!activeIds.has(existingPeerId)) {
-          closePeer(existingPeerId);
-        }
-      }
-
+      const nextServerMap = new Map<string, Participant>();
       for (const p of msg.participants) {
-        if (p.id === participantId) continue;
-        const peer = getOrCreatePeer(p.id, p.joinedAt);
-        if (
-          participantId > p.id &&
-          !peer.initialOfferSent &&
-          !peer.pc.remoteDescription &&
-          peer.pc.signalingState === 'stable' &&
-          !peer.makingOffer
-        ) {
-          try {
-            peer.makingOffer = true;
-            peer.initialOfferSent = true;
-            const offer = await peer.pc.createOffer({
-              offerToReceiveAudio: true,
-              offerToReceiveVideo: true,
-            });
-            await peer.pc.setLocalDescription(offer);
-            if (peer.pc.localDescription) {
-              sendSignal({
-                type: 'webrtc:offer',
-                targetId: p.id,
-                sdp: serializeSdp(peer.pc.localDescription),
-              });
-            }
-          } catch {
-            // ignore
-          } finally {
-            peer.makingOffer = false;
-          }
-        }
+        nextServerMap.set(p.id, p);
       }
+      serverParticipantsRef.current = nextServerMap;
+
+      if (msg.messages.length > 0) {
+        setMessages((prev) => {
+          const byId = new Map(prev.map((m) => [m.id, m]));
+          let changed = false;
+          for (const m of msg.messages) {
+            if (!byId.has(m.id)) {
+              byId.set(m.id, m);
+              changed = true;
+            }
+          }
+          if (!changed) return prev;
+          const merged = Array.from(byId.values()).sort((a, b) => a.timestamp - b.timestamp);
+          messagesRef.current = merged;
+          return merged;
+        });
+      }
+
+      await reconcileParticipantsRef.current();
       return;
     }
 
-    if (msg.type === 'participant:joined') {
-      setParticipants((prev) => {
-        if (prev.some((p) => p.id === msg.participant.id)) {
-          return prev.map((p) => (p.id === msg.participant.id ? msg.participant : p));
-        }
-        return [...prev, msg.participant];
-      });
-      if (msg.participant.id !== participantId) {
-        const peer = getOrCreatePeer(msg.participant.id, msg.participant.joinedAt);
-        if (
-          participantId > msg.participant.id &&
-          !peer.initialOfferSent &&
-          !peer.pc.remoteDescription &&
-          peer.pc.signalingState === 'stable' &&
-          !peer.makingOffer
-        ) {
-          try {
-            peer.makingOffer = true;
-            peer.initialOfferSent = true;
-            const offer = await peer.pc.createOffer({
-              offerToReceiveAudio: true,
-              offerToReceiveVideo: true,
-            });
-            await peer.pc.setLocalDescription(offer);
-            if (peer.pc.localDescription) {
-              sendSignal({
-                type: 'webrtc:offer',
-                targetId: msg.participant.id,
-                sdp: serializeSdp(peer.pc.localDescription),
-              });
-            }
-          } catch {
-            // ignore
-          } finally {
-            peer.makingOffer = false;
-          }
-        }
-      }
-      return;
-    }
-
-    if (msg.type === 'participant:updated') {
-      setParticipants((prev) =>
-        prev.map((p) => (p.id === msg.participant.id ? msg.participant : p)),
-      );
+    if (msg.type === 'participant:joined' || msg.type === 'participant:updated') {
+      serverParticipantsRef.current.set(msg.participant.id, msg.participant);
+      await reconcileParticipantsRef.current();
       return;
     }
 
     if (msg.type === 'participant:left') {
-      setParticipants((prev) => prev.filter((p) => p.id !== msg.participantId));
-      closePeer(msg.participantId);
+      serverParticipantsRef.current.delete(msg.participantId);
+      mqttParticipantsRef.current.delete(msg.participantId);
+      await reconcileParticipantsRef.current();
       return;
     }
 
     if (msg.type === 'chat:message') {
       setMessages((prev) => {
         if (prev.some((m) => m.id === msg.message.id)) return prev;
-        return [...prev, msg.message];
+        const next = [...prev, msg.message].sort((a, b) => a.timestamp - b.timestamp);
+        messagesRef.current = next;
+        return next;
       });
       return;
     }
@@ -536,10 +630,357 @@ export function useMeetingRoom({
     }
   };
 
-  // Dual-transport connection: WebSocket primary + automatic HTTP Sync fallback
+  // Multi-transport connection: Direct Browser MQTT over WSS + Server WebSocket / HTTP fallback
   useEffect(() => {
     if (!enabled || !roomCode) return;
     isUnmountedRef.current = false;
+    joinedAtRef.current = Date.now();
+    serverParticipantsRef.current = new Map();
+    mqttParticipantsRef.current = new Map();
+    wsConnectedRef.current = false;
+    httpConnectedRef.current = false;
+    mqttConnectedRef.current = false;
+    setConnectionState('connecting');
+
+    // --- 1. Direct Browser MQTT over WSS ---
+    const cleanRoom = roomCode.toLowerCase().replace(/[^a-z0-9]/g, '');
+    const roomTopic = `${MQTT_TOPIC_PREFIX}/${cleanRoom}`;
+    let mqttClient: MqttClient | null = null;
+    let mqttBrokerIdx = 0;
+    let mqttFallbackTimer: number | null = null;
+    let pendingMqttPackets: BrowserBusPacket[] = [];
+
+    const publishBrowserPacket = (pkt: BrowserBusPacket) => {
+      if (mqttClient && mqttClient.connected) {
+        mqttClient.publish(roomTopic, JSON.stringify(pkt), { qos: 0 });
+      } else if (pkt.kind !== 'heartbeat' && pkt.kind !== 'lobby:peek') {
+        pendingMqttPackets.push(pkt);
+        if (pendingMqttPackets.length > 80) {
+          pendingMqttPackets = pendingMqttPackets.slice(-80);
+        }
+      }
+    };
+
+    mqttPublishSignalRef.current = (msg: ClientWsMessage) => {
+      if (msg.type === 'ping' || msg.type === 'join') return;
+
+      if (msg.type === 'media:update') {
+        publishBrowserPacket({
+          kind: 'participant:updated',
+          senderId: participantId,
+          participant: buildSelfParticipant(),
+        });
+        return;
+      }
+
+      if (msg.type === 'chat:send') {
+        publishBrowserPacket({
+          kind: 'chat:message',
+          senderId: participantId,
+          message: {
+            id: msg.id,
+            senderId: participantId,
+            senderName: identityRef.current.displayName || 'Convidado',
+            text: msg.text,
+            timestamp: Date.now(),
+          },
+        });
+        return;
+      }
+
+      if (msg.type === 'reaction:send') {
+        publishBrowserPacket({
+          kind: 'reaction:event',
+          senderId: participantId,
+          reaction: {
+            id: msg.id || `${participantId}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            senderId: participantId,
+            senderName: identityRef.current.displayName || 'Convidado',
+            emoji: msg.emoji,
+            timestamp: Date.now(),
+          },
+        });
+        return;
+      }
+
+      if (msg.type === 'caption:send') {
+        publishBrowserPacket({
+          kind: 'caption:event',
+          senderId: participantId,
+          caption: {
+            id: msg.id || `${participantId}-${Date.now()}`,
+            senderId: participantId,
+            senderName: identityRef.current.displayName || 'Convidado',
+            text: msg.text,
+            isFinal: msg.isFinal,
+            timestamp: Date.now(),
+          },
+        });
+        return;
+      }
+
+      if (msg.type === 'webrtc:offer') {
+        publishBrowserPacket({
+          kind: 'rtc:signal',
+          fromId: participantId,
+          targetId: msg.targetId,
+          payload: { type: 'webrtc:offer', sdp: serializeSdp(msg.sdp) },
+        });
+        return;
+      }
+
+      if (msg.type === 'webrtc:answer') {
+        publishBrowserPacket({
+          kind: 'rtc:signal',
+          fromId: participantId,
+          targetId: msg.targetId,
+          payload: { type: 'webrtc:answer', sdp: serializeSdp(msg.sdp) },
+        });
+        return;
+      }
+
+      if (msg.type === 'webrtc:ice-candidate') {
+        publishBrowserPacket({
+          kind: 'rtc:signal',
+          fromId: participantId,
+          targetId: msg.targetId,
+          payload: { type: 'webrtc:ice-candidate', candidate: msg.candidate },
+        });
+      }
+    };
+
+    const connectBrowserMqtt = () => {
+      if (isUnmountedRef.current) return;
+      if (mqttFallbackTimer) {
+        window.clearTimeout(mqttFallbackTimer);
+        mqttFallbackTimer = null;
+      }
+      if (mqttClient) {
+        try {
+          mqttClient.end(true);
+        } catch {
+          // ignore
+        }
+        mqttClient = null;
+      }
+
+      const brokerUrl = BROWSER_MQTT_BROKERS[mqttBrokerIdx % BROWSER_MQTT_BROKERS.length];
+      let settled = false;
+
+      const client = mqtt.connect(brokerUrl, {
+        clientId: `rda-cli-${participantId.slice(0, 8)}-${Math.random().toString(36).slice(2, 7)}`,
+        clean: true,
+        connectTimeout: 6000,
+        reconnectPeriod: 2000,
+        keepalive: 25,
+      });
+      mqttClient = client;
+
+      mqttFallbackTimer = window.setTimeout(() => {
+        if (!settled && !client.connected && !isUnmountedRef.current) {
+          mqttBrokerIdx += 1;
+          connectBrowserMqtt();
+        }
+      }, 6500);
+
+      client.on('connect', () => {
+        if (isUnmountedRef.current || mqttClient !== client) return;
+        settled = true;
+        if (mqttFallbackTimer) {
+          window.clearTimeout(mqttFallbackTimer);
+          mqttFallbackTimer = null;
+        }
+        mqttConnectedRef.current = true;
+        syncConnectionBadge();
+
+        client.subscribe(roomTopic, { qos: 0 }, () => {
+          if (isUnmountedRef.current || !client.connected) return;
+          publishBrowserPacket({
+            kind: 'hello',
+            senderId: participantId,
+            participant: buildSelfParticipant(),
+          });
+          const queued = pendingMqttPackets.splice(0, pendingMqttPackets.length);
+          for (const pkt of queued) {
+            publishBrowserPacket(pkt);
+          }
+        });
+      });
+
+      client.on('offline', () => {
+        if (isUnmountedRef.current) return;
+        mqttConnectedRef.current = false;
+        syncConnectionBadge();
+      });
+
+      client.on('close', () => {
+        if (isUnmountedRef.current) return;
+        mqttConnectedRef.current = false;
+        syncConnectionBadge();
+      });
+
+      client.on('message', (_topic, payload) => {
+        if (isUnmountedRef.current) return;
+        let pkt: BrowserBusPacket;
+        try {
+          pkt = JSON.parse(payload.toString()) as BrowserBusPacket;
+        } catch {
+          return;
+        }
+        if (!pkt || typeof pkt !== 'object') return;
+
+        if ('senderId' in pkt && pkt.senderId === participantId) return;
+        if (pkt.kind === 'rtc:signal' && pkt.fromId === participantId) return;
+
+        const now = Date.now();
+
+        if (pkt.kind === 'lobby:peek') {
+          publishBrowserPacket({
+            kind: 'presence:reply',
+            senderId: participantId,
+            targetId: pkt.senderId,
+            participant: buildSelfParticipant(),
+            messages: [],
+          });
+          return;
+        }
+
+        if (pkt.kind === 'hello') {
+          mqttParticipantsRef.current.set(pkt.participant.id, {
+            participant: pkt.participant,
+            lastSeenAt: now,
+          });
+          publishBrowserPacket({
+            kind: 'presence:reply',
+            senderId: participantId,
+            targetId: pkt.participant.id,
+            participant: buildSelfParticipant(),
+            messages: messagesRef.current.slice(-50),
+          });
+          void reconcileParticipantsRef.current();
+          return;
+        }
+
+        if (pkt.kind === 'presence:reply') {
+          if (pkt.targetId && pkt.targetId !== participantId) return;
+          mqttParticipantsRef.current.set(pkt.participant.id, {
+            participant: pkt.participant,
+            lastSeenAt: now,
+          });
+          if (Array.isArray(pkt.messages) && pkt.messages.length > 0) {
+            setMessages((prev) => {
+              const byId = new Map(prev.map((m) => [m.id, m]));
+              let changed = false;
+              for (const m of pkt.messages) {
+                if (!byId.has(m.id)) {
+                  byId.set(m.id, m);
+                  changed = true;
+                }
+              }
+              if (!changed) return prev;
+              const merged = Array.from(byId.values()).sort((a, b) => a.timestamp - b.timestamp);
+              messagesRef.current = merged;
+              return merged;
+            });
+          }
+          void reconcileParticipantsRef.current();
+          return;
+        }
+
+        if (pkt.kind === 'heartbeat' || pkt.kind === 'participant:updated') {
+          mqttParticipantsRef.current.set(pkt.participant.id, {
+            participant: pkt.participant,
+            lastSeenAt: now,
+          });
+          void reconcileParticipantsRef.current();
+          return;
+        }
+
+        if (pkt.kind === 'participant:left') {
+          mqttParticipantsRef.current.delete(pkt.participantId);
+          serverParticipantsRef.current.delete(pkt.participantId);
+          void reconcileParticipantsRef.current();
+          return;
+        }
+
+        if (pkt.kind === 'chat:message') {
+          void handleServerEventRef.current({
+            type: 'chat:message',
+            message: pkt.message,
+          });
+          return;
+        }
+
+        if (pkt.kind === 'reaction:event') {
+          void handleServerEventRef.current({
+            type: 'reaction:event',
+            reaction: pkt.reaction,
+          });
+          return;
+        }
+
+        if (pkt.kind === 'caption:event') {
+          void handleServerEventRef.current({
+            type: 'caption:event',
+            caption: pkt.caption,
+          });
+          return;
+        }
+
+        if (pkt.kind === 'rtc:signal') {
+          if (pkt.targetId !== participantId) return;
+          if (pkt.payload.type === 'webrtc:offer') {
+            void handleServerEventRef.current({
+              type: 'webrtc:offer',
+              fromId: pkt.fromId,
+              sdp: pkt.payload.sdp,
+            });
+          } else if (pkt.payload.type === 'webrtc:answer') {
+            void handleServerEventRef.current({
+              type: 'webrtc:answer',
+              fromId: pkt.fromId,
+              sdp: pkt.payload.sdp,
+            });
+          } else {
+            void handleServerEventRef.current({
+              type: 'webrtc:ice-candidate',
+              fromId: pkt.fromId,
+              candidate: pkt.payload.candidate,
+            });
+          }
+        }
+      });
+
+      client.on('error', () => {
+        // fallback timer / reconnectPeriod handles failover
+      });
+    };
+
+    connectBrowserMqtt();
+
+    const mqttHeartbeatInterval = window.setInterval(() => {
+      if (mqttClient && mqttClient.connected) {
+        publishBrowserPacket({
+          kind: 'heartbeat',
+          senderId: participantId,
+          participant: buildSelfParticipant(),
+        });
+      }
+      const now = Date.now();
+      let pruned = false;
+      for (const [id, entry] of mqttParticipantsRef.current.entries()) {
+        if (id !== participantId && now - entry.lastSeenAt > MQTT_PEER_TTL_MS) {
+          mqttParticipantsRef.current.delete(id);
+          pruned = true;
+        }
+      }
+      if (pruned) {
+        void reconcileParticipantsRef.current();
+      }
+    }, 4000);
+
+    // --- 2. Server.ts WebSocket + HTTP Sync Transport (bonus when same backend supports it) ---
+    let httpFailureCount = 0;
 
     const runHttpSync = async () => {
       if (isUnmountedRef.current) return;
@@ -563,11 +1004,14 @@ export function useMeetingRoom({
             events: outgoing,
           }),
         });
-        if (!res.ok) {
-          if (outgoing.length > 0) {
+        const contentType = res.headers.get('content-type') || '';
+        if (!res.ok || !contentType.includes('application/json')) {
+          httpFailureCount += 1;
+          httpConnectedRef.current = false;
+          if (!mqttConnectedRef.current && outgoing.length > 0) {
             pendingHttpEventsRef.current.unshift(...outgoing);
           }
-          setConnectionState('reconnecting');
+          syncConnectionBadge();
           return;
         }
         const data = (await res.json()) as {
@@ -576,8 +1020,9 @@ export function useMeetingRoom({
           messages: ChatMessage[];
           events: ServerWsMessage[];
         };
-        setConnectionState('connected');
-        setServerError(null);
+        httpFailureCount = 0;
+        httpConnectedRef.current = true;
+        syncConnectionBadge();
 
         await handleServerEventRef.current({
           type: 'room:state',
@@ -590,10 +1035,12 @@ export function useMeetingRoom({
           await handleServerEventRef.current(evt);
         }
       } catch {
-        if (outgoing.length > 0) {
+        httpFailureCount += 1;
+        httpConnectedRef.current = false;
+        if (!mqttConnectedRef.current && outgoing.length > 0) {
           pendingHttpEventsRef.current.unshift(...outgoing);
         }
-        setConnectionState('reconnecting');
+        syncConnectionBadge();
       }
     };
 
@@ -611,8 +1058,9 @@ export function useMeetingRoom({
       wsRef.current = ws;
 
       ws.onopen = () => {
-        setConnectionState('connected');
-        setServerError(null);
+        wsConnectedRef.current = true;
+        httpFailureCount = 0;
+        syncConnectionBadge();
         ws.send(
           JSON.stringify({
             type: 'join',
@@ -645,14 +1093,18 @@ export function useMeetingRoom({
       };
 
       ws.onclose = () => {
+        wsConnectedRef.current = false;
         if (isUnmountedRef.current) return;
         wsRef.current = null;
-        void runHttpSync();
-        reconnectTimerRef.current = window.setTimeout(connectWs, 3500);
+        syncConnectionBadge();
+        if (httpFailureCount < 3) {
+          void runHttpSync();
+        }
+        reconnectTimerRef.current = window.setTimeout(connectWs, 5000);
       };
 
       ws.onerror = () => {
-        // close handler or HTTP sync takes over
+        // close handler handles cleanup
       };
     };
 
@@ -662,13 +1114,14 @@ export function useMeetingRoom({
       if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
         void runHttpSync();
       }
-    }, 600);
+    }, 650);
 
     const httpPollInterval = window.setInterval(() => {
-      if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
-        void runHttpSync();
-      }
-    }, 1000);
+      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) return;
+      // Back off HTTP polling if the current host (e.g. static preview) doesn't serve /api
+      if (httpFailureCount >= 3 && mqttConnectedRef.current) return;
+      void runHttpSync();
+    }, 1500);
 
     const pingInterval = window.setInterval(() => {
       if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
@@ -677,6 +1130,11 @@ export function useMeetingRoom({
     }, 20000);
 
     const handleBeforeUnload = () => {
+      publishBrowserPacket({
+        kind: 'participant:left',
+        senderId: participantId,
+        participantId,
+      });
       if (navigator.sendBeacon) {
         const blob = new Blob([JSON.stringify({ participantId })], {
           type: 'application/json',
@@ -688,6 +1146,25 @@ export function useMeetingRoom({
 
     return () => {
       isUnmountedRef.current = true;
+      publishBrowserPacket({
+        kind: 'participant:left',
+        senderId: participantId,
+        participantId,
+      });
+      mqttPublishSignalRef.current = () => {};
+      if (mqttFallbackTimer) {
+        window.clearTimeout(mqttFallbackTimer);
+      }
+      window.clearInterval(mqttHeartbeatInterval);
+      if (mqttClient) {
+        try {
+          mqttClient.end(true);
+        } catch {
+          // ignore
+        }
+        mqttClient = null;
+      }
+
       window.removeEventListener('beforeunload', handleBeforeUnload);
       window.clearTimeout(initialHttpTimer);
       window.clearInterval(httpPollInterval);
@@ -709,7 +1186,7 @@ export function useMeetingRoom({
         closePeer(peerId);
       }
     };
-  }, [closePeer, enabled, getOrCreatePeer, participantId, roomCode]);
+  }, [buildSelfParticipant, closePeer, enabled, getOrCreatePeer, participantId, roomCode, syncConnectionBadge]);
 
   // Live Captions via Browser SpeechRecognition (pt-BR)
   useEffect(() => {
@@ -751,11 +1228,23 @@ export function useMeetingRoom({
       const transcript = result[0].transcript.trim();
       if (!transcript) return;
       const id = `${participantId}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const isFinal = Boolean(result.isFinal);
       sendSignal({
         type: 'caption:send',
         id,
         text: transcript,
-        isFinal: Boolean(result.isFinal),
+        isFinal,
+      });
+      void handleServerEventRef.current({
+        type: 'caption:event',
+        caption: {
+          id,
+          senderId: participantId,
+          senderName: identityRef.current.displayName || 'Convidado',
+          text: transcript,
+          isFinal,
+          timestamp: Date.now(),
+        },
       });
     };
 
@@ -802,6 +1291,16 @@ export function useMeetingRoom({
         id,
         text: trimmed,
       });
+      void handleServerEventRef.current({
+        type: 'chat:message',
+        message: {
+          id,
+          senderId: participantId,
+          senderName: identityRef.current.displayName || 'Convidado',
+          text: trimmed,
+          timestamp: Date.now(),
+        },
+      });
     },
     [participantId, sendSignal],
   );
@@ -813,6 +1312,16 @@ export function useMeetingRoom({
         type: 'reaction:send',
         id,
         emoji,
+      });
+      void handleServerEventRef.current({
+        type: 'reaction:event',
+        reaction: {
+          id,
+          senderId: participantId,
+          senderName: identityRef.current.displayName || 'Convidado',
+          emoji,
+          timestamp: Date.now(),
+        },
       });
     },
     [participantId, sendSignal],

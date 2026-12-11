@@ -162,13 +162,23 @@ export function useMediaDevices() {
           })) || (await tryGetUserMedia({ audio: true, video: true }));
       }
 
-      // 3. If combined capture failed OR missed a live track, acquire missing video/audio separately and merge
+      // 3. If combined capture failed OR missed a live track, acquire missing audio/video separately (audio FIRST for mobile stability)
       let videoError: unknown = null;
       let audioError: unknown = null;
 
       if (!stream) {
-        let videoStream: MediaStream | null = null;
         let audioStream: MediaStream | null = null;
+        let videoStream: MediaStream | null = null;
+
+        try {
+          audioStream = await navigator.mediaDevices.getUserMedia({
+            audio: audioConstraint,
+            video: false,
+          });
+        } catch (ea) {
+          audioError = ea;
+          audioStream = await tryGetUserMedia({ audio: true, video: false });
+        }
 
         try {
           videoStream = await navigator.mediaDevices.getUserMedia({
@@ -182,19 +192,9 @@ export function useMediaDevices() {
             (await tryGetUserMedia({ audio: false, video: true }));
         }
 
-        try {
-          audioStream = await navigator.mediaDevices.getUserMedia({
-            audio: audioConstraint,
-            video: false,
-          });
-        } catch (ea) {
-          audioError = ea;
-          audioStream = await tryGetUserMedia({ audio: true, video: false });
-        }
-
         const mergedTracks: MediaStreamTrack[] = [
-          ...(videoStream ? videoStream.getVideoTracks() : []),
           ...(audioStream ? audioStream.getAudioTracks() : []),
+          ...(videoStream ? videoStream.getVideoTracks() : []),
         ];
 
         if (mergedTracks.length > 0) {
@@ -210,16 +210,21 @@ export function useMediaDevices() {
           setMediaError(formatMediaErrorMessage(audioError || videoError || lastError, 'both'));
         }
       } else {
-        // Guard against browsers that return combined stream missing a live audio or video track
+        // Guard against browsers that return combined stream missing a live audio track
         const hasLiveAudio = stream.getAudioTracks().some((t) => t.readyState === 'live');
         if (!hasLiveAudio) {
-          const extraAudio =
-            (await tryGetUserMedia({ audio: audioConstraint, video: false })) ||
-            (await tryGetUserMedia({ audio: true, video: false }));
+          let fallbackAudioErr: unknown = null;
+          let extraAudio: MediaStream | null = null;
+          try {
+            extraAudio = await navigator.mediaDevices.getUserMedia({ audio: audioConstraint, video: false });
+          } catch (e) {
+            fallbackAudioErr = e;
+            extraAudio = await tryGetUserMedia({ audio: true, video: false });
+          }
           if (extraAudio) {
             extraAudio.getAudioTracks().forEach((t) => stream!.addTrack(t));
           } else {
-            setMediaError(formatMediaErrorMessage(lastError, 'audio'));
+            setMediaError(formatMediaErrorMessage(fallbackAudioErr || lastError, 'audio'));
           }
         }
       }
@@ -240,6 +245,11 @@ export function useMediaDevices() {
 
         stream.getAudioTracks().forEach((t) => {
           t.enabled = !nextMuted;
+          t.onended = () => {
+            if (localStreamRef.current === stream) {
+              setIsMuted(true);
+            }
+          };
         });
         stream.getVideoTracks().forEach((t) => {
           t.enabled = !nextCameraOff;
