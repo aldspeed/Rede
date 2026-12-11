@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import type { RecentRoomRecord } from '../types/meeting';
 import { parseRoomInput } from '../utils/roomCode';
+import { BrandLogo } from './BrandLogo';
 
 interface HomeViewProps {
   recentRooms: RecentRoomRecord[];
@@ -67,9 +68,10 @@ export function HomeView({
             onClick={(e) => {
               e.preventDefault();
             }}
-            className="font-display text-xl font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-2.5 font-display text-xl font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
           >
-            Vértice Meet
+            <BrandLogo size={36} />
+            <span>Rede de Discipulos</span>
           </a>
 
           {/* Zone 2: Clean single-line nav links */}
@@ -118,7 +120,7 @@ export function HomeView({
             {/* Left Column: Primary workflow */}
             <div className="lg:col-span-6 flex flex-col justify-center">
               <p className="text-sm font-medium text-blue-600 mb-3">
-                Comunicação em tempo real no navegador
+                O lugar onde os discipulos sentam para aprender
               </p>
               <h1
                 className="font-display font-bold tracking-tight text-slate-900 mb-5"
@@ -128,7 +130,7 @@ export function HomeView({
                   textWrap: 'balance',
                 }}
               >
-                Reuniões em vídeo com clareza para sua equipe
+                Rede de Discipulos
               </h1>
               <p className="text-base text-slate-600 leading-relaxed max-w-xl mb-8">
                 Crie uma sala instantânea sem cadastro, compartilhe o código com sua equipe e
@@ -353,6 +355,28 @@ export function HomeView({
           </div>
         </section>
       </main>
+
+      <footer className="border-t border-slate-200 bg-white">
+        <div className="max-w-7xl mx-auto px-6 py-6 flex flex-col sm:flex-row items-center justify-between gap-4">
+          <div className="inline-flex items-center gap-2.5 font-display text-base font-bold tracking-tight text-slate-900 whitespace-nowrap">
+            <BrandLogo size={30} />
+            <span>Rede Apostólica Atos</span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-6 text-xs text-slate-500">
+            <a href="#recursos" className="hover:text-slate-800 transition-colors">
+              Recursos
+            </a>
+            <a href="#atalhos" className="hover:text-slate-800 transition-colors">
+              Atalhos
+            </a>
+            <a href="#recentes" className="hover:text-slate-800 transition-colors">
+              Salas recentes
+            </a>
+            <span>© {now.getFullYear()} Rede Apostólica Atos</span>
+          </div>
+        </div>
+      </footer>
     </div>
   );
 }

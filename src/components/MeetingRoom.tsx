@@ -24,6 +24,7 @@ import type { MediaDeviceLists } from '../hooks/useMediaDevices';
 import { useMeetingRoom } from '../hooks/useMeetingRoom';
 import type { Participant } from '../types/meeting';
 import { buildShareUrl, formatDuration } from '../utils/roomCode';
+import { BrandLogo } from './BrandLogo';
 import { MeetingSidebar, type SidebarTab } from './MeetingSidebar';
 import { ParticipantTile } from './ParticipantTile';
 
@@ -265,8 +266,9 @@ export function MeetingRoom({
       {/* Subtle Top Bar */}
       <header className="h-12 px-4 sm:px-6 border-b border-slate-800/80 bg-[#0F172A] flex items-center justify-between gap-4 shrink-0">
         <div className="flex items-center gap-3 min-w-0">
-          <span className="font-display text-sm font-bold text-white whitespace-nowrap">
-            Vértice Meet
+          <span className="inline-flex items-center gap-2 font-display text-sm font-bold text-white whitespace-nowrap">
+            <BrandLogo size={28} />
+            <span>Rede de Discipulos</span>
           </span>
           <span className="text-slate-600" aria-hidden="true">
             ·
@@ -470,8 +472,15 @@ export function MeetingRoom({
 
       {/* Bottom Control Dock */}
       <footer className="h-20 px-4 sm:px-6 border-t border-slate-800/80 bg-[#0F172A] flex items-center justify-between gap-4 shrink-0">
-        {/* Left: Timer & Code */}
+        {/* Left: Brand, Timer & Code */}
         <div className="hidden md:flex items-center gap-3 min-w-0">
+          <span className="inline-flex items-center gap-1.5 font-display text-xs font-semibold text-slate-200 whitespace-nowrap">
+            <BrandLogo size={26} />
+            <span>Rede Apostólica Atos</span>
+          </span>
+          <span className="text-slate-700" aria-hidden="true">
+            ·
+          </span>
           <span className="font-mono text-sm font-medium text-slate-200 tabular-nums">
             {formatDuration(elapsedSeconds)}
           </span>

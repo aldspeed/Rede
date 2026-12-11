@@ -5,6 +5,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { ArrowLeft, RotateCcw } from 'lucide-react';
+import { BrandLogo } from './components/BrandLogo';
 import { HomeView } from './components/HomeView';
 import { MeetingRoom } from './components/MeetingRoom';
 import { PreJoinLobby } from './components/PreJoinLobby';
@@ -205,7 +206,10 @@ export default function App() {
       <div className="min-h-dvh bg-slate-50 text-slate-900 flex flex-col">
         <header className="border-b border-slate-200 bg-white">
           <div className="max-w-6xl mx-auto px-6 h-16 flex items-center justify-between">
-            <span className="font-display text-lg font-bold text-slate-900">Vértice Meet</span>
+            <span className="inline-flex items-center gap-2.5 font-display text-lg font-bold text-slate-900">
+              <BrandLogo size={34} />
+              <span>Rede de Discipulos</span>
+            </span>
           </div>
         </header>
 
@@ -240,6 +244,16 @@ export default function App() {
             </div>
           </div>
         </main>
+
+        <footer className="border-t border-slate-200 bg-white">
+          <div className="max-w-6xl mx-auto px-6 py-4 flex items-center justify-between gap-4">
+            <span className="inline-flex items-center gap-2 font-display text-sm font-bold text-slate-900">
+              <BrandLogo size={28} />
+              <span>Rede Apostólica Atos</span>
+            </span>
+            <span className="text-xs text-slate-500">Chamada encerrada</span>
+          </div>
+        </footer>
       </div>
     );
   }

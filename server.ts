@@ -368,7 +368,7 @@ async function startServer() {
   }
 
   server.listen(PORT, '0.0.0.0', () => {
-    console.log(`Vértice Meet server running on http://0.0.0.0:${PORT}`);
+    console.log(`Rede de Discipulos server running on http://0.0.0.0:${PORT}`);
   });
 }
 

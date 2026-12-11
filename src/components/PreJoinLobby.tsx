@@ -14,6 +14,7 @@ import type { RoomSummary } from '../types/meeting';
 import type { MediaDeviceLists } from '../hooks/useMediaDevices';
 import { useAudioLevel } from '../hooks/useAudioLevel';
 import { buildShareUrl, getInitials } from '../utils/roomCode';
+import { BrandLogo } from './BrandLogo';
 
 interface PreJoinLobbyProps {
   roomCode: string;
@@ -140,8 +141,9 @@ export function PreJoinLobby({
             <span className="text-slate-300" aria-hidden="true">
               /
             </span>
-            <span className="font-display text-base font-bold text-slate-900 whitespace-nowrap">
-              Vértice Meet
+            <span className="inline-flex items-center gap-2 font-display text-base font-bold text-slate-900 whitespace-nowrap">
+              <BrandLogo size={32} />
+              <span>Rede de Discipulos</span>
             </span>
           </div>
 
@@ -393,6 +395,16 @@ export function PreJoinLobby({
           </div>
         </div>
       </main>
+
+      <footer className="border-t border-slate-200 bg-white">
+        <div className="max-w-6xl mx-auto px-6 py-4 flex items-center justify-between gap-4">
+          <div className="inline-flex items-center gap-2 font-display text-sm font-bold text-slate-900 whitespace-nowrap">
+            <BrandLogo size={28} />
+            <span>Rede Apostólica Atos</span>
+          </div>
+          <span className="text-xs text-slate-500">Pré-sala de áudio e vídeo</span>
+        </div>
+      </footer>
     </div>
   );
 }
