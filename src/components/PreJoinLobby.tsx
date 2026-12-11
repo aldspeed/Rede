@@ -129,9 +129,11 @@ export function PreJoinLobby({
       }
     };
     void fetchSummary();
-    const interval = window.setInterval(fetchSummary, 5000);
+    const quickFollowUp = window.setTimeout(fetchSummary, 600);
+    const interval = window.setInterval(fetchSummary, 3000);
     return () => {
       active = false;
+      window.clearTimeout(quickFollowUp);
       window.clearInterval(interval);
     };
   }, [roomCode]);

@@ -1,12 +1,16 @@
+import crypto from 'crypto';
 import express from 'express';
 import http from 'http';
+import mqtt, { type MqttClient } from 'mqtt';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
 import type {
-  Participant,
+  CaptionEvent,
   ChatMessage,
   ClientWsMessage,
+  Participant,
+  ReactionEvent,
   ServerWsMessage,
 } from './src/types/meeting.ts';
 
@@ -16,7 +20,20 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 const MAX_CHAT_HISTORY = 200;
 const HTTP_CLIENT_TTL_MS = 15000;
+const REMOTE_PARTICIPANT_TTL_MS = 18000;
 const ROOM_CODE_REGEX = /^[a-z0-9-]{3,36}$/;
+
+const INSTANCE_ID =
+  typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `inst-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+
+const BUS_TOPIC_PREFIX = 'rda-discipulos/v1-6735871d/rooms';
+const MQTT_BROKERS = [
+  'mqtts://broker.emqx.io:8883',
+  'mqtts://broker.hivemq.com:8883',
+  'mqtts://test.mosquitto.org:8883',
+];
 
 interface ConnectedClient {
   ws: WebSocket | null;
@@ -27,14 +44,84 @@ interface ConnectedClient {
   pendingEvents: ServerWsMessage[];
 }
 
+interface RemoteParticipantEntry {
+  participant: Participant;
+  origin: string;
+  lastSeenAt: number;
+}
+
 interface ServerRoom {
   roomCode: string;
   clients: Map<string, ConnectedClient>;
+  remoteParticipants: Map<string, RemoteParticipantEntry>;
   messages: ChatMessage[];
   createdAt: number;
 }
 
+type BusPacket =
+  | {
+      type: 'presence:request';
+      origin: string;
+      roomCode: string;
+    }
+  | {
+      type: 'presence:sync';
+      origin: string;
+      roomCode: string;
+      participants: Participant[];
+      messages: ChatMessage[];
+    }
+  | {
+      type: 'participant:joined';
+      origin: string;
+      roomCode: string;
+      participant: Participant;
+    }
+  | {
+      type: 'participant:updated';
+      origin: string;
+      roomCode: string;
+      participant: Participant;
+    }
+  | {
+      type: 'participant:left';
+      origin: string;
+      roomCode: string;
+      participantId: string;
+    }
+  | {
+      type: 'chat:message';
+      origin: string;
+      roomCode: string;
+      message: ChatMessage;
+    }
+  | {
+      type: 'reaction:event';
+      origin: string;
+      roomCode: string;
+      reaction: ReactionEvent;
+    }
+  | {
+      type: 'caption:event';
+      origin: string;
+      roomCode: string;
+      caption: CaptionEvent;
+    }
+  | {
+      type: 'rtc:signal';
+      origin: string;
+      roomCode: string;
+      fromId: string;
+      targetId: string;
+      payload:
+        | { type: 'webrtc:offer'; sdp: RTCSessionDescriptionInit }
+        | { type: 'webrtc:answer'; sdp: RTCSessionDescriptionInit }
+        | { type: 'webrtc:ice-candidate'; candidate: RTCIceCandidateInit };
+    };
+
 const rooms = new Map<string, ServerRoom>();
+let mqttClient: MqttClient | null = null;
+let brokerIndex = 0;
 
 function normalizeRoomCode(raw: string): string {
   const compact = raw
@@ -80,7 +167,7 @@ function sendToClient(client: ConnectedClient, payload: ServerWsMessage) {
   }
 }
 
-function broadcastToRoom(
+function broadcastToLocalClients(
   room: ServerRoom,
   payload: ServerWsMessage,
   excludeParticipantId?: string,
@@ -91,12 +178,30 @@ function broadcastToRoom(
   }
 }
 
+function getLocalParticipants(room: ServerRoom): Participant[] {
+  return Array.from(room.clients.values()).map((c) => c.participant);
+}
+
+function getAllRoomParticipants(room: ServerRoom): Participant[] {
+  const byId = new Map<string, Participant>();
+  for (const entry of room.remoteParticipants.values()) {
+    byId.set(entry.participant.id, entry.participant);
+  }
+  for (const client of room.clients.values()) {
+    byId.set(client.participant.id, client.participant);
+  }
+  return Array.from(byId.values()).sort(
+    (a, b) => a.joinedAt - b.joinedAt || a.id.localeCompare(b.id),
+  );
+}
+
 function getOrCreateRoom(roomCode: string): ServerRoom {
   let room = rooms.get(roomCode);
   if (!room) {
     room = {
       roomCode,
       clients: new Map(),
+      remoteParticipants: new Map(),
       messages: [],
       createdAt: Date.now(),
     };
@@ -105,20 +210,310 @@ function getOrCreateRoom(roomCode: string): ServerRoom {
   return room;
 }
 
-function pruneStaleHttpClients(room: ServerRoom) {
+function publishRoomBus(roomCode: string, packet: BusPacket) {
+  if (!mqttClient || !mqttClient.connected) return;
+  const topic = `${BUS_TOPIC_PREFIX}/${roomCode}`;
+  mqttClient.publish(topic, JSON.stringify(packet), { qos: 0 });
+}
+
+function broadcastPresenceSync(room: ServerRoom) {
+  const localParticipants = getLocalParticipants(room);
+  if (localParticipants.length === 0) return;
+  publishRoomBus(room.roomCode, {
+    type: 'presence:sync',
+    origin: INSTANCE_ID,
+    roomCode: room.roomCode,
+    participants: localParticipants,
+    messages: room.messages.slice(-60),
+  });
+}
+
+function cleanupRoomIfEmpty(room: ServerRoom) {
+  if (room.clients.size === 0 && room.remoteParticipants.size === 0) {
+    rooms.delete(room.roomCode);
+  }
+}
+
+function pruneStaleClients(room: ServerRoom) {
   const now = Date.now();
   for (const [id, client] of room.clients.entries()) {
     if (client.transport === 'http' && now - client.lastSeenAt > HTTP_CLIENT_TTL_MS) {
       room.clients.delete(id);
-      broadcastToRoom(room, {
+      broadcastToLocalClients(room, {
+        type: 'participant:left',
+        participantId: id,
+      });
+      publishRoomBus(room.roomCode, {
+        type: 'participant:left',
+        origin: INSTANCE_ID,
+        roomCode: room.roomCode,
+        participantId: id,
+      });
+    }
+  }
+
+  for (const [id, remote] of room.remoteParticipants.entries()) {
+    if (now - remote.lastSeenAt > REMOTE_PARTICIPANT_TTL_MS) {
+      room.remoteParticipants.delete(id);
+      broadcastToLocalClients(room, {
         type: 'participant:left',
         participantId: id,
       });
     }
   }
-  if (room.clients.size === 0) {
-    rooms.delete(room.roomCode);
+
+  cleanupRoomIfEmpty(room);
+}
+
+function participantsDiffer(a: Participant, b: Participant): boolean {
+  return (
+    a.name !== b.name ||
+    a.isMuted !== b.isMuted ||
+    a.isCameraOff !== b.isCameraOff ||
+    a.isScreenSharing !== b.isScreenSharing ||
+    a.handRaised !== b.handRaised ||
+    a.avatarColor !== b.avatarColor
+  );
+}
+
+function handleBusPacket(packet: BusPacket) {
+  if (!packet || typeof packet !== 'object' || packet.origin === INSTANCE_ID) return;
+  const code = normalizeRoomCode(packet.roomCode || '');
+  if (!ROOM_CODE_REGEX.test(code)) return;
+
+  if (packet.type === 'presence:request') {
+    const room = rooms.get(code);
+    if (room && room.clients.size > 0) {
+      broadcastPresenceSync(room);
+    }
+    return;
   }
+
+  if (packet.type === 'presence:sync') {
+    const hasIncoming = Array.isArray(packet.participants) && packet.participants.length > 0;
+    let room = rooms.get(code);
+    if (!room && !hasIncoming) return;
+    if (!room) {
+      room = getOrCreateRoom(code);
+    }
+
+    const now = Date.now();
+    const incomingIds = new Set<string>();
+
+    for (const p of packet.participants) {
+      if (!p?.id || room.clients.has(p.id)) continue;
+      incomingIds.add(p.id);
+      const prev = room.remoteParticipants.get(p.id);
+      room.remoteParticipants.set(p.id, {
+        participant: p,
+        origin: packet.origin,
+        lastSeenAt: now,
+      });
+      if (!prev) {
+        broadcastToLocalClients(room, {
+          type: 'participant:joined',
+          participant: p,
+        });
+      } else if (participantsDiffer(prev.participant, p)) {
+        broadcastToLocalClients(room, {
+          type: 'participant:updated',
+          participant: p,
+        });
+      }
+    }
+
+    // Remove remote participants previously hosted by this origin that are no longer present
+    for (const [remoteId, entry] of room.remoteParticipants.entries()) {
+      if (entry.origin === packet.origin && !incomingIds.has(remoteId)) {
+        room.remoteParticipants.delete(remoteId);
+        broadcastToLocalClients(room, {
+          type: 'participant:left',
+          participantId: remoteId,
+        });
+      }
+    }
+
+    // Merge missed chat messages from remote instance
+    if (Array.isArray(packet.messages) && packet.messages.length > 0) {
+      const existingIds = new Set(room.messages.map((m) => m.id));
+      let added = false;
+      for (const msg of packet.messages) {
+        if (msg?.id && !existingIds.has(msg.id)) {
+          existingIds.add(msg.id);
+          room.messages.push(msg);
+          added = true;
+          broadcastToLocalClients(room, {
+            type: 'chat:message',
+            message: msg,
+          });
+        }
+      }
+      if (added) {
+        room.messages.sort((a, b) => a.timestamp - b.timestamp);
+        if (room.messages.length > MAX_CHAT_HISTORY) {
+          room.messages = room.messages.slice(-MAX_CHAT_HISTORY);
+        }
+      }
+    }
+
+    cleanupRoomIfEmpty(room);
+    return;
+  }
+
+  const room = rooms.get(code);
+
+  if (packet.type === 'participant:joined') {
+    const targetRoom = room || getOrCreateRoom(code);
+    if (targetRoom.clients.has(packet.participant.id)) return;
+    const prev = targetRoom.remoteParticipants.get(packet.participant.id);
+    targetRoom.remoteParticipants.set(packet.participant.id, {
+      participant: packet.participant,
+      origin: packet.origin,
+      lastSeenAt: Date.now(),
+    });
+    broadcastToLocalClients(targetRoom, {
+      type: prev ? 'participant:updated' : 'participant:joined',
+      participant: packet.participant,
+    });
+    return;
+  }
+
+  if (!room) return;
+
+  if (packet.type === 'participant:updated') {
+    if (room.clients.has(packet.participant.id)) return;
+    room.remoteParticipants.set(packet.participant.id, {
+      participant: packet.participant,
+      origin: packet.origin,
+      lastSeenAt: Date.now(),
+    });
+    broadcastToLocalClients(room, {
+      type: 'participant:updated',
+      participant: packet.participant,
+    });
+    return;
+  }
+
+  if (packet.type === 'participant:left') {
+    if (room.remoteParticipants.delete(packet.participantId)) {
+      broadcastToLocalClients(room, {
+        type: 'participant:left',
+        participantId: packet.participantId,
+      });
+    }
+    cleanupRoomIfEmpty(room);
+    return;
+  }
+
+  if (packet.type === 'chat:message') {
+    if (!room.messages.some((m) => m.id === packet.message.id)) {
+      room.messages.push(packet.message);
+      if (room.messages.length > MAX_CHAT_HISTORY) {
+        room.messages = room.messages.slice(-MAX_CHAT_HISTORY);
+      }
+      broadcastToLocalClients(room, {
+        type: 'chat:message',
+        message: packet.message,
+      });
+    }
+    return;
+  }
+
+  if (packet.type === 'reaction:event') {
+    broadcastToLocalClients(room, {
+      type: 'reaction:event',
+      reaction: packet.reaction,
+    });
+    return;
+  }
+
+  if (packet.type === 'caption:event') {
+    broadcastToLocalClients(room, {
+      type: 'caption:event',
+      caption: packet.caption,
+    });
+    return;
+  }
+
+  if (packet.type === 'rtc:signal') {
+    const target = room.clients.get(packet.targetId);
+    if (!target) return;
+    if (packet.payload.type === 'webrtc:offer') {
+      sendToClient(target, {
+        type: 'webrtc:offer',
+        fromId: packet.fromId,
+        sdp: packet.payload.sdp,
+      });
+    } else if (packet.payload.type === 'webrtc:answer') {
+      sendToClient(target, {
+        type: 'webrtc:answer',
+        fromId: packet.fromId,
+        sdp: packet.payload.sdp,
+      });
+    } else {
+      sendToClient(target, {
+        type: 'webrtc:ice-candidate',
+        fromId: packet.fromId,
+        candidate: packet.payload.candidate,
+      });
+    }
+  }
+}
+
+function connectMqttBus() {
+  const brokerUrl = MQTT_BROKERS[brokerIndex % MQTT_BROKERS.length];
+  let settled = false;
+
+  const client = mqtt.connect(brokerUrl, {
+    clientId: `rda-srv-${INSTANCE_ID.slice(0, 12)}-${Math.random().toString(36).slice(2, 6)}`,
+    clean: true,
+    connectTimeout: 6000,
+    reconnectPeriod: 2500,
+    keepalive: 30,
+  });
+  mqttClient = client;
+
+  const fallbackTimer = setTimeout(() => {
+    if (!settled && !client.connected) {
+      brokerIndex += 1;
+      try {
+        client.end(true);
+      } catch {
+        // ignore
+      }
+      connectMqttBus();
+    }
+  }, 6500);
+
+  client.on('connect', () => {
+    settled = true;
+    clearTimeout(fallbackTimer);
+    client.subscribe(`${BUS_TOPIC_PREFIX}/+`, { qos: 0 }, () => {
+      for (const room of rooms.values()) {
+        if (room.clients.size > 0) {
+          publishRoomBus(room.roomCode, {
+            type: 'presence:request',
+            origin: INSTANCE_ID,
+            roomCode: room.roomCode,
+          });
+          broadcastPresenceSync(room);
+        }
+      }
+    });
+  });
+
+  client.on('message', (_topic, payload) => {
+    try {
+      const parsed = JSON.parse(payload.toString('utf8')) as BusPacket;
+      handleBusPacket(parsed);
+    } catch {
+      // ignore malformed packet
+    }
+  });
+
+  client.on('error', () => {
+    // reconnect / fallback timer handles broker rotation
+  });
 }
 
 function handleClientAction(room: ServerRoom, sender: ConnectedClient, msg: ClientWsMessage) {
@@ -142,9 +537,16 @@ function handleClientAction(room: ServerRoom, sender: ConnectedClient, msg: Clie
       changed = true;
     }
     if (changed) {
-      broadcastToRoom(room, {
+      const updated = { ...p };
+      broadcastToLocalClients(room, {
         type: 'participant:updated',
-        participant: { ...p },
+        participant: updated,
+      });
+      publishRoomBus(room.roomCode, {
+        type: 'participant:updated',
+        origin: INSTANCE_ID,
+        roomCode: room.roomCode,
+        participant: updated,
       });
     }
     return;
@@ -168,8 +570,14 @@ function handleClientAction(room: ServerRoom, sender: ConnectedClient, msg: Clie
       room.messages = room.messages.slice(-MAX_CHAT_HISTORY);
     }
 
-    broadcastToRoom(room, {
+    broadcastToLocalClients(room, {
       type: 'chat:message',
+      message: chatMessage,
+    });
+    publishRoomBus(room.roomCode, {
+      type: 'chat:message',
+      origin: INSTANCE_ID,
+      roomCode: room.roomCode,
       message: chatMessage,
     });
     return;
@@ -179,15 +587,22 @@ function handleClientAction(room: ServerRoom, sender: ConnectedClient, msg: Clie
     const emoji = sanitizeText(msg.emoji, 12);
     if (!emoji) return;
     const reactionId = sanitizeText(msg.id, 64) || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    broadcastToRoom(room, {
+    const reaction: ReactionEvent = {
+      id: reactionId,
+      senderId: sender.participant.id,
+      senderName: sender.participant.name,
+      emoji,
+      timestamp: Date.now(),
+    };
+    broadcastToLocalClients(room, {
       type: 'reaction:event',
-      reaction: {
-        id: reactionId,
-        senderId: sender.participant.id,
-        senderName: sender.participant.name,
-        emoji,
-        timestamp: Date.now(),
-      },
+      reaction,
+    });
+    publishRoomBus(room.roomCode, {
+      type: 'reaction:event',
+      origin: INSTANCE_ID,
+      roomCode: room.roomCode,
+      reaction,
     });
     return;
   }
@@ -196,16 +611,23 @@ function handleClientAction(room: ServerRoom, sender: ConnectedClient, msg: Clie
     const text = sanitizeText(msg.text, 300);
     if (!text) return;
     const captionId = sanitizeText(msg.id, 64) || `${sender.participant.id}-${Date.now()}`;
-    broadcastToRoom(room, {
+    const caption: CaptionEvent = {
+      id: captionId,
+      senderId: sender.participant.id,
+      senderName: sender.participant.name,
+      text,
+      isFinal: Boolean(msg.isFinal),
+      timestamp: Date.now(),
+    };
+    broadcastToLocalClients(room, {
       type: 'caption:event',
-      caption: {
-        id: captionId,
-        senderId: sender.participant.id,
-        senderName: sender.participant.name,
-        text,
-        isFinal: Boolean(msg.isFinal),
-        timestamp: Date.now(),
-      },
+      caption,
+    });
+    publishRoomBus(room.roomCode, {
+      type: 'caption:event',
+      origin: INSTANCE_ID,
+      roomCode: room.roomCode,
+      caption,
     });
     return;
   }
@@ -216,35 +638,73 @@ function handleClientAction(room: ServerRoom, sender: ConnectedClient, msg: Clie
     msg.type === 'webrtc:ice-candidate'
   ) {
     const target = room.clients.get(msg.targetId);
-    if (!target) return;
+    if (target) {
+      if (msg.type === 'webrtc:offer') {
+        sendToClient(target, {
+          type: 'webrtc:offer',
+          fromId: sender.participant.id,
+          sdp: msg.sdp,
+        });
+      } else if (msg.type === 'webrtc:answer') {
+        sendToClient(target, {
+          type: 'webrtc:answer',
+          fromId: sender.participant.id,
+          sdp: msg.sdp,
+        });
+      } else {
+        sendToClient(target, {
+          type: 'webrtc:ice-candidate',
+          fromId: sender.participant.id,
+          candidate: msg.candidate,
+        });
+      }
+      return;
+    }
+
+    // Target participant is on another server instance -> relay via MQTT bus
     if (msg.type === 'webrtc:offer') {
-      sendToClient(target, {
-        type: 'webrtc:offer',
+      publishRoomBus(room.roomCode, {
+        type: 'rtc:signal',
+        origin: INSTANCE_ID,
+        roomCode: room.roomCode,
         fromId: sender.participant.id,
-        sdp: msg.sdp,
+        targetId: msg.targetId,
+        payload: { type: 'webrtc:offer', sdp: msg.sdp },
       });
     } else if (msg.type === 'webrtc:answer') {
-      sendToClient(target, {
-        type: 'webrtc:answer',
+      publishRoomBus(room.roomCode, {
+        type: 'rtc:signal',
+        origin: INSTANCE_ID,
+        roomCode: room.roomCode,
         fromId: sender.participant.id,
-        sdp: msg.sdp,
+        targetId: msg.targetId,
+        payload: { type: 'webrtc:answer', sdp: msg.sdp },
       });
     } else {
-      sendToClient(target, {
-        type: 'webrtc:ice-candidate',
+      publishRoomBus(room.roomCode, {
+        type: 'rtc:signal',
+        origin: INSTANCE_ID,
+        roomCode: room.roomCode,
         fromId: sender.participant.id,
-        candidate: msg.candidate,
+        targetId: msg.targetId,
+        payload: { type: 'webrtc:ice-candidate', candidate: msg.candidate },
       });
     }
   }
 }
 
 async function startServer() {
+  connectMqttBus();
+
   const app = express();
   app.use(express.json({ limit: '1mb' }));
 
   app.get('/api/health', (_req, res) => {
-    res.json({ status: 'ok', activeRooms: rooms.size });
+    res.json({
+      status: 'ok',
+      activeRooms: rooms.size,
+      busConnected: Boolean(mqttClient?.connected),
+    });
   });
 
   app.post('/api/rooms', (_req, res) => {
@@ -264,6 +724,11 @@ async function startServer() {
     }
     const room = rooms.get(code);
     if (!room) {
+      publishRoomBus(code, {
+        type: 'presence:request',
+        origin: INSTANCE_ID,
+        roomCode: code,
+      });
       res.json({
         roomCode: code,
         exists: false,
@@ -272,15 +737,22 @@ async function startServer() {
       });
       return;
     }
-    pruneStaleHttpClients(room);
-    const participants = Array.from(room.clients.values()).map((c) => ({
-      id: c.participant.id,
-      name: c.participant.name,
-      avatarColor: c.participant.avatarColor,
+    pruneStaleClients(room);
+    if (room.remoteParticipants.size === 0) {
+      publishRoomBus(code, {
+        type: 'presence:request',
+        origin: INSTANCE_ID,
+        roomCode: code,
+      });
+    }
+    const participants = getAllRoomParticipants(room).map((p) => ({
+      id: p.id,
+      name: p.name,
+      avatarColor: p.avatarColor,
     }));
     res.json({
       roomCode: code,
-      exists: true,
+      exists: participants.length > 0,
       participantCount: participants.length,
       participants,
     });
@@ -314,12 +786,13 @@ async function startServer() {
     }
 
     const room = getOrCreateRoom(code);
-    pruneStaleHttpClients(room);
+    pruneStaleClients(room);
 
     let client = room.clients.get(participantId);
     const now = Date.now();
 
     if (!client) {
+      room.remoteParticipants.delete(participantId);
       const participant: Participant = {
         id: participantId,
         name: sanitizeText(body.participant?.name, 48) || 'Convidado',
@@ -339,7 +812,7 @@ async function startServer() {
         pendingEvents: [],
       };
       room.clients.set(participantId, client);
-      broadcastToRoom(
+      broadcastToLocalClients(
         room,
         {
           type: 'participant:joined',
@@ -347,6 +820,17 @@ async function startServer() {
         },
         participantId,
       );
+      publishRoomBus(code, {
+        type: 'participant:joined',
+        origin: INSTANCE_ID,
+        roomCode: code,
+        participant,
+      });
+      publishRoomBus(code, {
+        type: 'presence:request',
+        origin: INSTANCE_ID,
+        roomCode: code,
+      });
     } else {
       client.lastSeenAt = now;
       if (client.transport === 'http' && body.participant) {
@@ -365,9 +849,16 @@ async function startServer() {
           p.isCameraOff = nextCam;
           p.isScreenSharing = nextScreen;
           p.handRaised = nextHand;
-          broadcastToRoom(room, {
+          const updated = { ...p };
+          broadcastToLocalClients(room, {
             type: 'participant:updated',
-            participant: { ...p },
+            participant: updated,
+          });
+          publishRoomBus(code, {
+            type: 'participant:updated',
+            origin: INSTANCE_ID,
+            roomCode: code,
+            participant: updated,
           });
         }
       }
@@ -380,7 +871,7 @@ async function startServer() {
     }
 
     const queuedEvents = client.pendingEvents.splice(0, client.pendingEvents.length);
-    const participants = Array.from(room.clients.values()).map((c) => c.participant);
+    const participants = getAllRoomParticipants(room);
 
     res.json({
       roomCode: code,
@@ -399,13 +890,17 @@ async function startServer() {
       const c = room.clients.get(participantId)!;
       if (!c.ws || c.ws.readyState !== WebSocket.OPEN) {
         room.clients.delete(participantId);
-        broadcastToRoom(room, {
+        broadcastToLocalClients(room, {
           type: 'participant:left',
           participantId,
         });
-        if (room.clients.size === 0) {
-          rooms.delete(code);
-        }
+        publishRoomBus(code, {
+          type: 'participant:left',
+          origin: INSTANCE_ID,
+          roomCode: code,
+          participantId,
+        });
+        cleanupRoomIfEmpty(room);
       }
     }
     res.json({ ok: true });
@@ -414,19 +909,26 @@ async function startServer() {
   const server = http.createServer(app);
   const wss = new WebSocketServer({ server, path: '/ws' });
 
-  // Keep WebSocket connections alive through reverse proxies and prune dead clients
+  // Keep WebSocket connections alive, prune stale clients, and sync cross-instance room presence every 5s
+  const presenceInterval = setInterval(() => {
+    for (const room of rooms.values()) {
+      pruneStaleClients(room);
+      if (room.clients.size > 0) {
+        broadcastPresenceSync(room);
+      }
+    }
+  }, 5000);
+
   const heartbeatInterval = setInterval(() => {
     for (const clientWs of wss.clients) {
       if (clientWs.readyState === WebSocket.OPEN) {
         clientWs.ping();
       }
     }
-    for (const room of rooms.values()) {
-      pruneStaleHttpClients(room);
-    }
   }, 15000);
 
   wss.on('close', () => {
+    clearInterval(presenceInterval);
     clearInterval(heartbeatInterval);
   });
 
@@ -441,13 +943,17 @@ async function startServer() {
         const existing = room.clients.get(participant.id);
         if (existing && existing.ws === ws) {
           room.clients.delete(participant.id);
-          broadcastToRoom(room, {
+          broadcastToLocalClients(room, {
             type: 'participant:left',
             participantId: participant.id,
           });
-          if (room.clients.size === 0) {
-            rooms.delete(roomCode);
-          }
+          publishRoomBus(roomCode, {
+            type: 'participant:left',
+            origin: INSTANCE_ID,
+            roomCode,
+            participantId: participant.id,
+          });
+          cleanupRoomIfEmpty(room);
         }
       }
       activeClient = null;
@@ -486,6 +992,7 @@ async function startServer() {
         }
 
         const room = getOrCreateRoom(code);
+        room.remoteParticipants.delete(participantId);
         const previous = room.clients.get(participantId);
         const wasHttpFallback = Boolean(previous && previous.transport === 'http');
 
@@ -518,7 +1025,7 @@ async function startServer() {
         };
         room.clients.set(participantId, activeClient);
 
-        const allParticipants = Array.from(room.clients.values()).map((c) => c.participant);
+        const allParticipants = getAllRoomParticipants(room);
         sendToClient(activeClient, {
           type: 'room:state',
           roomCode: code,
@@ -534,7 +1041,7 @@ async function startServer() {
         }
 
         if (!wasHttpFallback) {
-          broadcastToRoom(
+          broadcastToLocalClients(
             room,
             {
               type: 'participant:joined',
@@ -542,8 +1049,14 @@ async function startServer() {
             },
             participantId,
           );
+          publishRoomBus(code, {
+            type: 'participant:joined',
+            origin: INSTANCE_ID,
+            roomCode: code,
+            participant,
+          });
         } else {
-          broadcastToRoom(
+          broadcastToLocalClients(
             room,
             {
               type: 'participant:updated',
@@ -551,7 +1064,20 @@ async function startServer() {
             },
             participantId,
           );
+          publishRoomBus(code, {
+            type: 'participant:updated',
+            origin: INSTANCE_ID,
+            roomCode: code,
+            participant,
+          });
         }
+
+        // Ask any other server instances in this room to reply immediately with their participants
+        publishRoomBus(code, {
+          type: 'presence:request',
+          origin: INSTANCE_ID,
+          roomCode: code,
+        });
         return;
       }
 
