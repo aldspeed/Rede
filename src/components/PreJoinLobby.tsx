@@ -360,7 +360,7 @@ export function PreJoinLobby({
                     onClick={onToggleMute}
                     disabled={isRequestingMic}
                     aria-label={isMuted ? 'Ativar microfone' : 'Desativar microfone'}
-                    className={`w-11 h-11 rounded-full flex items-center justify-center transition-colors cursor-pointer disabled:opacity-70 ${
+                    className={`w-11 h-11 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
                       isMuted
                         ? 'bg-red-600 hover:bg-red-700 text-white'
                         : 'bg-slate-800/90 hover:bg-slate-700 text-white border border-white/15'

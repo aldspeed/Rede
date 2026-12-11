@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 
 const IS_MOBILE_BROWSER =
-  typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod|Mobi/i.test(navigator.userAgent);
+  typeof navigator !== 'undefined' &&
+  (/Android|iPhone|iPad|iPod|Mobi|\bwv\b|WebView|Capacitor|Cordova/i.test(navigator.userAgent) ||
+    (/Macintosh/i.test(navigator.userAgent) && navigator.maxTouchPoints > 1));
 
 export function useAudioLevel(stream: MediaStream | null, isMuted: boolean): {
   level: number;
