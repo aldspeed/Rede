@@ -6,16 +6,35 @@ export interface MediaDeviceLists {
   audioOutputs: MediaDeviceInfo[];
 }
 
+function isEmbeddedOrInAppBrowser(): boolean {
+  if (typeof window === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  const isWebView =
+    /\bwv\b|WebView|FBAN|FBAV|Instagram|WhatsApp|Telegram|Line|GSA\/|TikTok|Snapchat/i.test(ua);
+  const isStandalone =
+    window.matchMedia?.('(display-mode: standalone)').matches ||
+    Boolean((navigator as unknown as { standalone?: boolean }).standalone);
+  const isIframe = window.self !== window.top;
+  return isWebView || isStandalone || isIframe;
+}
+
 function formatMediaErrorMessage(err: unknown, context: 'both' | 'video' | 'audio'): string {
   const name = err && typeof err === 'object' && 'name' in err ? String((err as { name: string }).name) : '';
   if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+    const inApp = isEmbeddedOrInAppBrowser();
     if (context === 'video') {
-      return 'Permissão da câmera bloqueada. Autorize a câmera nas configurações do navegador e toque em Tentar novamente.';
+      return inApp
+        ? 'O aplicativo bloqueou a câmera. Libere a Câmera nas Configurações do aparelho ou copie o link e abra no Chrome/Safari.'
+        : 'Permissão da câmera bloqueada. Autorize a câmera nas configurações do navegador e toque em Tentar novamente.';
     }
     if (context === 'audio') {
-      return 'Permissão do microfone bloqueada. Autorize o microfone nas configurações do navegador e toque no ícone do microfone.';
+      return inApp
+        ? 'O aplicativo bloqueou o microfone. Libere o Microfone para este aplicativo nas Configurações do aparelho ou copie o link para abrir no Chrome/Safari.'
+        : 'Permissão do microfone bloqueada no navegador. Toque no cadeado/configurações da barra de endereço para liberar o microfone e tente novamente.';
     }
-    return 'Permissão de câmera/microfone bloqueada. Toque no ícone de cadeado na barra de endereço para liberar o acesso e tente novamente.';
+    return inApp
+      ? 'O aplicativo bloqueou câmera e microfone. Libere as permissões nas Configurações do aparelho ou copie o link e abra no Chrome/Safari.'
+      : 'Permissão de câmera/microfone bloqueada. Toque no ícone de cadeado na barra de endereço para liberar o acesso e tente novamente.';
   }
   if (name === 'NotReadableError' || name === 'TrackStartError') {
     return 'A câmera ou o microfone está em uso por outro aplicativo. Feche outros apps e toque em Tentar novamente.';
@@ -46,6 +65,9 @@ export function useMediaDevices() {
   const [facingMode, setFacingMode] = useState<'user' | 'environment'>('user');
   const [mediaError, setMediaError] = useState<string | null>(null);
   const [isLoadingMedia, setIsLoadingMedia] = useState(false);
+  const [isRequestingMic, setIsRequestingMic] = useState(false);
+  const [micPermissionBlocked, setMicPermissionBlocked] = useState(false);
+  const [micAttemptCount, setMicAttemptCount] = useState(0);
 
   const [devices, setDevices] = useState<MediaDeviceLists>({
     audioInputs: [],
@@ -200,14 +222,31 @@ export function useMediaDevices() {
         if (mergedTracks.length > 0) {
           stream = new MediaStream(mergedTracks);
           if (!audioStream && videoStream) {
-            setMediaError(formatMediaErrorMessage(audioError || lastError, 'audio'));
+            const errObj = audioError || lastError;
+            const errName =
+              errObj && typeof errObj === 'object' && 'name' in errObj
+                ? String((errObj as { name: string }).name)
+                : '';
+            if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
+              setMicPermissionBlocked(true);
+            }
+            setMediaError(formatMediaErrorMessage(errObj, 'audio'));
           } else if (!videoStream && audioStream) {
+            setMicPermissionBlocked(false);
             setMediaError(formatMediaErrorMessage(videoError || lastError, 'video'));
           }
         } else {
+          const errObj = audioError || videoError || lastError;
+          const errName =
+            errObj && typeof errObj === 'object' && 'name' in errObj
+              ? String((errObj as { name: string }).name)
+              : '';
+          if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
+            setMicPermissionBlocked(true);
+          }
           setIsCameraOff(true);
           setIsMuted(true);
-          setMediaError(formatMediaErrorMessage(audioError || videoError || lastError, 'both'));
+          setMediaError(formatMediaErrorMessage(errObj, 'both'));
         }
       } else {
         // Guard against browsers that return combined stream missing a live audio track
@@ -224,7 +263,15 @@ export function useMediaDevices() {
           if (extraAudio) {
             extraAudio.getAudioTracks().forEach((t) => stream!.addTrack(t));
           } else {
-            setMediaError(formatMediaErrorMessage(fallbackAudioErr || lastError, 'audio'));
+            const errObj = fallbackAudioErr || lastError;
+            const errName =
+              errObj && typeof errObj === 'object' && 'name' in errObj
+                ? String((errObj as { name: string }).name)
+                : '';
+            if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
+              setMicPermissionBlocked(true);
+            }
+            setMediaError(formatMediaErrorMessage(errObj, 'audio'));
           }
         }
       }
@@ -232,6 +279,11 @@ export function useMediaDevices() {
       if (stream) {
         const hasAudio = stream.getAudioTracks().some((t) => t.readyState === 'live');
         const hasVideo = stream.getVideoTracks().some((t) => t.readyState === 'live');
+
+        if (hasAudio) {
+          setMicPermissionBlocked(false);
+          setMicAttemptCount(0);
+        }
 
         const nextMuted = hasAudio
           ? Boolean(opts?.preserveMuteState && isMutedRef.current)
@@ -315,6 +367,8 @@ export function useMediaDevices() {
 
     // Acquire microphone track independently WITHOUT stopping the active camera first
     if (!currentStream || !hasLiveAudioTrack) {
+      setIsRequestingMic(true);
+      setMicAttemptCount((c) => c + 1);
       try {
         const audioOnly =
           (selectedAudioInput
@@ -349,16 +403,19 @@ export function useMediaDevices() {
             setLocalStream(audioOnly);
           }
           setIsMuted(false);
+          setMicPermissionBlocked(false);
           setMediaError(null);
           await refreshDevices();
           return;
         }
       } catch (err) {
-        // On some Android/WebView devices, opening audio after video is already running fails
-        // unless both are requested together in one getUserMedia call.
         const errName =
           err && typeof err === 'object' && 'name' in err ? String((err as { name: string }).name) : '';
-        if (errName !== 'NotAllowedError' && errName !== 'PermissionDeniedError') {
+        if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
+          setMicPermissionBlocked(true);
+        } else {
+          // On some Android/WebView devices, opening audio after video is already running fails
+          // unless both are requested together in one getUserMedia call.
           const recovered = await initLocalMedia({
             audioDeviceId: selectedAudioInput || undefined,
             videoDeviceId: selectedVideoInput || undefined,
@@ -367,12 +424,15 @@ export function useMediaDevices() {
           });
           if (recovered && recovered.getAudioTracks().some((t) => t.readyState === 'live')) {
             setIsMuted(false);
+            setMicPermissionBlocked(false);
             setMediaError(null);
             return;
           }
         }
         setMediaError(formatMediaErrorMessage(err, 'audio'));
         return;
+      } finally {
+        setIsRequestingMic(false);
       }
     }
 
@@ -590,6 +650,77 @@ export function useMediaDevices() {
     [acquireVideoTrackOnly, initLocalMedia, refreshDevices, selectedAudioInput],
   );
 
+  // Automatically retry microphone acquisition when user returns from OS/browser Settings or grants permission
+  useEffect(() => {
+    if (!micPermissionBlocked) return;
+
+    let permStatus: PermissionStatus | null = null;
+    let active = true;
+
+    const tryAutoAcquireMic = async () => {
+      if (!active) return;
+      const current = localStreamRef.current;
+      if (current?.getAudioTracks().some((t) => t.readyState === 'live')) return;
+      const audioOnly = await tryGetUserMedia({ audio: true, video: false });
+      if (!audioOnly || !active) return;
+      const newTrack = audioOnly.getAudioTracks()[0];
+      if (!newTrack) return;
+      if (current) {
+        current.getAudioTracks().forEach((t) => {
+          current.removeTrack(t);
+          t.stop();
+        });
+        current.addTrack(newTrack);
+        const refreshed = new MediaStream(current.getTracks());
+        localStreamRef.current = refreshed;
+        setLocalStream(refreshed);
+      } else {
+        localStreamRef.current = audioOnly;
+        setLocalStream(audioOnly);
+      }
+      setIsMuted(false);
+      setMicPermissionBlocked(false);
+      setMediaError(null);
+      await refreshDevices();
+    };
+
+    const handleReturn = () => {
+      if (document.visibilityState === 'visible') {
+        void tryAutoAcquireMic();
+      }
+    };
+
+    window.addEventListener('focus', handleReturn);
+    document.addEventListener('visibilitychange', handleReturn);
+
+    if (navigator.permissions?.query) {
+      void navigator.permissions
+        .query({ name: 'microphone' as PermissionName })
+        .then((status) => {
+          if (!active) return;
+          permStatus = status;
+          if (status.state === 'granted') {
+            void tryAutoAcquireMic();
+          }
+          status.onchange = () => {
+            if (status.state === 'granted') {
+              void tryAutoAcquireMic();
+            }
+          };
+        })
+        .catch(() => {});
+    }
+
+    return () => {
+      active = false;
+      window.removeEventListener('focus', handleReturn);
+      document.removeEventListener('visibilitychange', handleReturn);
+      if (permStatus) {
+        permStatus.onchange = null;
+      }
+    };
+  }, [micPermissionBlocked, refreshDevices]);
+
   useEffect(() => {
     const handler = () => {
       void refreshDevices();
@@ -611,6 +742,9 @@ export function useMediaDevices() {
     switchFacingMode,
     mediaError,
     isLoadingMedia,
+    isRequestingMic,
+    micPermissionBlocked,
+    micAttemptCount,
     devices,
     selectedAudioInput,
     selectedVideoInput,

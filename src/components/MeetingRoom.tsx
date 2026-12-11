@@ -13,6 +13,7 @@ import {
   MonitorOff,
   MonitorUp,
   PhoneOff,
+  RefreshCw,
   Settings,
   Smile,
   SwitchCamera,
@@ -72,6 +73,9 @@ interface MeetingRoomProps {
   onStartScreenShare: () => Promise<MediaStream | null>;
   onStopScreenShare: () => void;
   mediaError: string | null;
+  isRequestingMic: boolean;
+  micPermissionBlocked: boolean;
+  micAttemptCount: number;
   onLeave: () => void;
 }
 
@@ -99,6 +103,9 @@ export function MeetingRoom({
   onStartScreenShare,
   onStopScreenShare,
   mediaError,
+  isRequestingMic,
+  micPermissionBlocked,
+  micAttemptCount,
   onLeave,
 }: MeetingRoomProps) {
   const [handRaised, setHandRaised] = useState(false);
@@ -254,12 +261,29 @@ export function MeetingRoom({
   };
 
   const handleCopyInvite = async () => {
+    const shareUrl = buildShareUrl(roomCode);
     try {
-      await navigator.clipboard.writeText(buildShareUrl(roomCode));
+      await navigator.clipboard.writeText(shareUrl);
       setCopiedCode(true);
       window.setTimeout(() => setCopiedCode(false), 2000);
     } catch {
-      // ignore
+      try {
+        const textarea = document.createElement('textarea');
+        textarea.value = shareUrl;
+        textarea.setAttribute('readonly', '');
+        textarea.style.position = 'fixed';
+        textarea.style.opacity = '0';
+        document.body.appendChild(textarea);
+        textarea.select();
+        const ok = document.execCommand('copy');
+        document.body.removeChild(textarea);
+        if (ok) {
+          setCopiedCode(true);
+          window.setTimeout(() => setCopiedCode(false), 2000);
+        }
+      } catch {
+        // ignore
+      }
     }
   };
 
@@ -411,15 +435,43 @@ export function MeetingRoom({
 
           {/* Missing Mic / Media Error Helper */}
           {(mediaError || !localStream?.getAudioTracks().some((t) => t.readyState === 'live')) && (
-            <div className="mt-3 mx-auto flex flex-wrap items-center justify-center gap-3 px-4 py-2 rounded-xl bg-amber-500/15 border border-amber-500/35 text-xs text-amber-200">
+            <div className="mt-3 mx-auto max-w-xl flex flex-col items-center gap-2 px-4 py-2.5 rounded-xl bg-amber-500/15 border border-amber-500/35 text-xs text-amber-100 text-center">
               <span>{mediaError || 'Microfone ainda não está conectado neste aparelho.'}</span>
-              <button
-                type="button"
-                onClick={onToggleMute}
-                className="font-semibold text-amber-300 hover:text-amber-100 underline cursor-pointer"
-              >
-                Ativar microfone
-              </button>
+              {micAttemptCount > 0 && micPermissionBlocked && (
+                <span className="text-amber-300 font-medium">
+                  Toque confirmado — o aplicativo manteve o microfone bloqueado pelo sistema.
+                </span>
+              )}
+              <div className="flex flex-wrap items-center justify-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={onToggleMute}
+                  disabled={isRequestingMic}
+                  className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-amber-400/20 hover:bg-amber-400/30 border border-amber-400/40 font-semibold text-amber-200 disabled:opacity-60 cursor-pointer"
+                >
+                  {isRequestingMic && <RefreshCw className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />}
+                  <span>{isRequestingMic ? 'Verificando...' : 'Ativar microfone'}</span>
+                </button>
+                {micPermissionBlocked && (
+                  <button
+                    type="button"
+                    onClick={handleCopyInvite}
+                    className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-slate-900/80 hover:bg-slate-800 border border-amber-400/30 font-semibold text-amber-100 cursor-pointer"
+                  >
+                    {copiedCode ? (
+                      <>
+                        <Check className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
+                        <span>Link copiado!</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Copiar link para Chrome/Safari</span>
+                      </>
+                    )}
+                  </button>
+                )}
+              </div>
             </div>
           )}
 
@@ -529,15 +581,22 @@ export function MeetingRoom({
           <button
             type="button"
             onClick={onToggleMute}
+            disabled={isRequestingMic}
             aria-label={isMuted ? 'Ativar microfone (M)' : 'Desativar microfone (M)'}
             title={isMuted ? 'Ativar microfone (M)' : 'Desativar microfone (M)'}
-            className={`w-11 h-11 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
+            className={`w-11 h-11 rounded-full flex items-center justify-center transition-colors cursor-pointer disabled:opacity-70 ${
               isMuted
                 ? 'bg-red-600 hover:bg-red-700 text-white'
                 : 'bg-slate-800 hover:bg-slate-700 text-slate-100'
             }`}
           >
-            {isMuted ? <MicOff className="w-5 h-5" /> : <Mic className="w-5 h-5" />}
+            {isRequestingMic ? (
+              <RefreshCw className="w-5 h-5 animate-spin" />
+            ) : isMuted ? (
+              <MicOff className="w-5 h-5" />
+            ) : (
+              <Mic className="w-5 h-5" />
+            )}
           </button>
 
           <button

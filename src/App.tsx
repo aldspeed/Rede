@@ -54,6 +54,9 @@ export default function App() {
     switchFacingMode,
     mediaError,
     isLoadingMedia,
+    isRequestingMic,
+    micPermissionBlocked,
+    micAttemptCount,
     devices,
     selectedAudioInput,
     selectedVideoInput,
@@ -198,6 +201,9 @@ export default function App() {
         isMirrorEnabled={isMirrorEnabled}
         mediaError={mediaError}
         isLoadingMedia={isLoadingMedia}
+        isRequestingMic={isRequestingMic}
+        micPermissionBlocked={micPermissionBlocked}
+        micAttemptCount={micAttemptCount}
         devices={devices}
         selectedAudioInput={selectedAudioInput}
         selectedVideoInput={selectedVideoInput}
@@ -317,6 +323,9 @@ export default function App() {
       onStartScreenShare={startScreenShare}
       onStopScreenShare={stopScreenShare}
       mediaError={mediaError}
+      isRequestingMic={isRequestingMic}
+      micPermissionBlocked={micPermissionBlocked}
+      micAttemptCount={micAttemptCount}
       onLeave={handleLeaveRoom}
     />
   );

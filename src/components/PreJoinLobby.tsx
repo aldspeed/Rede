@@ -63,6 +63,9 @@ interface PreJoinLobbyProps {
   isMirrorEnabled: boolean;
   mediaError: string | null;
   isLoadingMedia: boolean;
+  isRequestingMic: boolean;
+  micPermissionBlocked: boolean;
+  micAttemptCount: number;
   devices: MediaDeviceLists;
   selectedAudioInput: string;
   selectedVideoInput: string;
@@ -87,6 +90,9 @@ export function PreJoinLobby({
   isMirrorEnabled,
   mediaError,
   isLoadingMedia,
+  isRequestingMic,
+  micPermissionBlocked,
+  micAttemptCount,
   devices,
   selectedAudioInput,
   selectedVideoInput,
@@ -222,12 +228,29 @@ export function PreJoinLobby({
   }, [roomCode]);
 
   const handleCopyLink = async () => {
+    const shareUrl = buildShareUrl(roomCode);
     try {
-      await navigator.clipboard.writeText(buildShareUrl(roomCode));
+      await navigator.clipboard.writeText(shareUrl);
       setCopied(true);
       window.setTimeout(() => setCopied(false), 2000);
     } catch {
-      // ignore clipboard errors
+      try {
+        const textarea = document.createElement('textarea');
+        textarea.value = shareUrl;
+        textarea.setAttribute('readonly', '');
+        textarea.style.position = 'fixed';
+        textarea.style.opacity = '0';
+        document.body.appendChild(textarea);
+        textarea.select();
+        const ok = document.execCommand('copy');
+        document.body.removeChild(textarea);
+        if (ok) {
+          setCopied(true);
+          window.setTimeout(() => setCopied(false), 2000);
+        }
+      } catch {
+        // ignore clipboard errors
+      }
     }
   };
 
@@ -335,14 +358,21 @@ export function PreJoinLobby({
                   <button
                     type="button"
                     onClick={onToggleMute}
+                    disabled={isRequestingMic}
                     aria-label={isMuted ? 'Ativar microfone' : 'Desativar microfone'}
-                    className={`w-11 h-11 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
+                    className={`w-11 h-11 rounded-full flex items-center justify-center transition-colors cursor-pointer disabled:opacity-70 ${
                       isMuted
                         ? 'bg-red-600 hover:bg-red-700 text-white'
                         : 'bg-slate-800/90 hover:bg-slate-700 text-white border border-white/15'
                     }`}
                   >
-                    {isMuted ? <MicOff className="w-5 h-5" /> : <Mic className="w-5 h-5" />}
+                    {isRequestingMic ? (
+                      <RefreshCw className="w-5 h-5 animate-spin" />
+                    ) : isMuted ? (
+                      <MicOff className="w-5 h-5" />
+                    ) : (
+                      <Mic className="w-5 h-5" />
+                    )}
                   </button>
 
                   <button
@@ -376,16 +406,48 @@ export function PreJoinLobby({
             </div>
 
             {mediaError && (
-              <div className="flex items-center justify-between gap-3 px-4 py-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs">
-                <span>{mediaError}</span>
-                <button
-                  type="button"
-                  onClick={onRetryMedia}
-                  className="inline-flex items-center gap-1 font-semibold text-amber-900 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
-                  Tentar novamente
-                </button>
+              <div className="flex flex-col gap-2.5 px-4 py-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs">
+                <div className="space-y-1">
+                  <p>{mediaError}</p>
+                  {micAttemptCount > 0 && micPermissionBlocked && (
+                    <p className="font-medium text-amber-800">
+                      Toque confirmado — o aplicativo manteve o microfone bloqueado pelo sistema.
+                    </p>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={micPermissionBlocked ? onToggleMute : onRetryMedia}
+                    disabled={isRequestingMic}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-900 text-white font-semibold hover:bg-amber-800 disabled:opacity-60 whitespace-nowrap cursor-pointer"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${isRequestingMic ? 'animate-spin' : ''}`}
+                      aria-hidden="true"
+                    />
+                    <span>{isRequestingMic ? 'Verificando...' : 'Tentar novamente'}</span>
+                  </button>
+                  {micPermissionBlocked && (
+                    <button
+                      type="button"
+                      onClick={handleCopyLink}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-amber-300 text-amber-950 font-semibold hover:bg-amber-100 whitespace-nowrap cursor-pointer"
+                    >
+                      {copied ? (
+                        <>
+                          <Check className="w-3.5 h-3.5 text-emerald-700" aria-hidden="true" />
+                          <span>Link copiado!</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>Copiar link para Chrome/Safari</span>
+                        </>
+                      )}
+                    </button>
+                  )}
+                </div>
               </div>
             )}
 
