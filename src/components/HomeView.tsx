@@ -133,8 +133,8 @@ export function HomeView({
                 Rede de Discipulos
               </h1>
               <p className="text-base text-slate-600 leading-relaxed max-w-xl mb-8">
-                Crie uma sala instantânea sem cadastro, compartilhe o código com sua equipe e
-                converse com áudio, vídeo, compartilhamento de tela e chat sincronizado.
+                Aqui é nosso lugar de encontro. Um lugar onde temos comunhão com a Palavra e com
+                os irmãos. Aqui sentamos para aprender!
               </p>
 
               {/* Action Controls */}
@@ -246,6 +246,7 @@ export function HomeView({
                     <img
                       src="/src/assets/images/studio_meeting_workspace_1796951547820.jpg"
                       alt="Ambiente moderno de trabalho durante uma chamada de vídeo"
+                      decoding="async"
                       referrerPolicy="no-referrer"
                       onError={() => setImgFailed(true)}
                       className="w-full h-full object-cover"

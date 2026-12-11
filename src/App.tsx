@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, RotateCcw } from 'lucide-react';
 import { BrandLogo } from './components/BrandLogo';
 import { HomeView } from './components/HomeView';
@@ -68,9 +68,19 @@ export default function App() {
     changeVideoInput,
   } = useMediaDevices();
 
-  // Initialize camera/mic automatically when entering lobby
+  const lobbyInitAttemptedRef = useRef(false);
+
+  // Reset auto-init flag whenever leaving lobby
   useEffect(() => {
-    if (stage === 'lobby' && !localStream && !isLoadingMedia) {
+    if (stage !== 'lobby') {
+      lobbyInitAttemptedRef.current = false;
+    }
+  }, [stage]);
+
+  // Initialize camera/mic once automatically when entering lobby
+  useEffect(() => {
+    if (stage === 'lobby' && !localStream && !isLoadingMedia && !lobbyInitAttemptedRef.current) {
+      lobbyInitAttemptedRef.current = true;
       void initLocalMedia();
     }
   }, [stage, localStream, isLoadingMedia, initLocalMedia]);

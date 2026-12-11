@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { memo, useEffect, useRef } from 'react';
 import { Hand, MicOff, Monitor, Pin, PinOff } from 'lucide-react';
 import type { Participant } from '../types/meeting';
 import { useAudioLevel } from '../hooks/useAudioLevel';
@@ -15,7 +15,30 @@ interface ParticipantTileProps {
   compact?: boolean;
 }
 
-export function ParticipantTile({
+const AudioBars = memo(function AudioBars({
+  level,
+  isSpeaking,
+}: {
+  level: number;
+  isSpeaking: boolean;
+}) {
+  return (
+    <div
+      className="flex items-end gap-0.5 h-3.5 px-1"
+      aria-label={isSpeaking ? 'Falando' : 'Microfone ativo'}
+    >
+      {[0.25, 0.5, 0.75].map((thresh, i) => (
+        <span
+          key={i}
+          className={`w-0.5 rounded-full ${level >= thresh ? 'bg-blue-400' : 'bg-white/35'}`}
+          style={{ height: `${(i + 1) * 4}px` }}
+        />
+      ))}
+    </div>
+  );
+});
+
+export const ParticipantTile = memo(function ParticipantTile({
   participant,
   stream,
   isLocal,
@@ -29,8 +52,7 @@ export function ParticipantTile({
   const { isSpeaking, level } = useAudioLevel(stream, participant.isMuted);
 
   const hasVideoTrack = Boolean(
-    stream &&
-      stream.getVideoTracks().some((t) => t.readyState === 'live' && t.enabled),
+    stream && stream.getVideoTracks().some((t) => t.readyState === 'live' && t.enabled),
   );
   const showVideo = hasVideoTrack && (!participant.isCameraOff || participant.isScreenSharing);
 
@@ -52,20 +74,20 @@ export function ParticipantTile({
           .setSinkId(audioOutputDeviceId)
           .catch(() => {});
       }
-    } else {
+    } else if (el.srcObject !== null) {
       el.srcObject = null;
     }
-  }, [audioOutputDeviceId, isLocal, stream, showVideo]);
+  }, [audioOutputDeviceId, isLocal, stream]);
 
   return (
     <div
-      className={`group relative w-full h-full rounded-2xl overflow-hidden bg-slate-900 border transition-colors ${
+      className={`group relative w-full h-full rounded-2xl overflow-hidden bg-slate-900 border ${
         isSpeaking
           ? 'border-blue-500 ring-2 ring-blue-500/70'
           : 'border-slate-800 hover:border-slate-700'
       }`}
     >
-      {/* Keep audio element mounted via video tag even when camera is off so remote audio plays! */}
+      {/* Keep audio element mounted via video tag even when camera is off so remote audio plays */}
       <video
         ref={videoRef}
         autoPlay
@@ -83,8 +105,8 @@ export function ParticipantTile({
           <div
             className={`${
               compact ? 'w-12 h-12 text-base' : 'w-20 h-20 text-2xl'
-            } rounded-full flex items-center justify-center font-display font-bold text-white shadow-sm transition-transform ${
-              isSpeaking ? 'scale-105 ring-4 ring-blue-500/40' : ''
+            } rounded-full flex items-center justify-center font-display font-bold text-white shadow-sm ${
+              isSpeaking ? 'ring-4 ring-blue-500/40' : ''
             }`}
             style={{ backgroundColor: participant.avatarColor }}
           >
@@ -138,23 +160,10 @@ export function ParticipantTile({
               <MicOff className="w-3.5 h-3.5" aria-hidden="true" />
             </span>
           ) : (
-            <div
-              className="flex items-end gap-0.5 h-3.5 px-1"
-              aria-label={isSpeaking ? 'Falando' : 'Microfone ativo'}
-            >
-              {[0.15, 0.4, 0.65].map((thresh, i) => (
-                <span
-                  key={i}
-                  className={`w-0.5 rounded-full transition-colors ${
-                    level >= thresh ? 'bg-blue-400' : 'bg-white/35'
-                  }`}
-                  style={{ height: `${(i + 1) * 4}px` }}
-                />
-              ))}
-            </div>
+            <AudioBars level={level} isSpeaking={isSpeaking} />
           )}
         </div>
       </div>
     </div>
   );
-}
+});

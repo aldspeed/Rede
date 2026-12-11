@@ -1,27 +1,36 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 export function useAudioLevel(stream: MediaStream | null, isMuted: boolean): {
   level: number;
   isSpeaking: boolean;
 } {
-  const [level, setLevel] = useState(0);
+  const [quantizedLevel, setQuantizedLevel] = useState(0);
+  const lastQuantizedRef = useRef(0);
 
   useEffect(() => {
     if (!stream || isMuted) {
-      setLevel(0);
+      if (lastQuantizedRef.current !== 0) {
+        lastQuantizedRef.current = 0;
+        setQuantizedLevel(0);
+      }
       return;
     }
 
     const audioTracks = stream.getAudioTracks();
     if (audioTracks.length === 0 || !audioTracks.some((t) => t.enabled && t.readyState === 'live')) {
-      setLevel(0);
+      if (lastQuantizedRef.current !== 0) {
+        lastQuantizedRef.current = 0;
+        setQuantizedLevel(0);
+      }
       return;
     }
 
-    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
     if (!AudioCtx) return;
 
-    let animationId = 0;
+    let intervalId = 0;
     let audioCtx: AudioContext | null = null;
     let source: MediaStreamAudioSourceNode | null = null;
     let analyser: AnalyserNode | null = null;
@@ -29,38 +38,40 @@ export function useAudioLevel(stream: MediaStream | null, isMuted: boolean): {
     try {
       audioCtx = new AudioCtx();
       analyser = audioCtx.createAnalyser();
-      analyser.fftSize = 256;
-      analyser.smoothingTimeConstant = 0.7;
+      analyser.fftSize = 128;
+      analyser.smoothingTimeConstant = 0.65;
 
       const audioOnlyStream = new MediaStream(audioTracks);
       source = audioCtx.createMediaStreamSource(audioOnlyStream);
       source.connect(analyser);
 
       const dataArray = new Uint8Array(analyser.frequencyBinCount);
-      let lastUpdate = 0;
 
-      const tick = (now: number) => {
-        if (analyser && now - lastUpdate > 90) {
-          analyser.getByteFrequencyData(dataArray);
-          let sum = 0;
-          for (let i = 0; i < dataArray.length; i += 1) {
-            sum += dataArray[i];
-          }
-          const avg = sum / dataArray.length;
-          const normalized = Math.min(1, Math.max(0, (avg - 6) / 55));
-          setLevel(normalized);
-          lastUpdate = now;
+      intervalId = window.setInterval(() => {
+        if (!analyser) return;
+        analyser.getByteFrequencyData(dataArray);
+        let sum = 0;
+        for (let i = 0; i < dataArray.length; i += 1) {
+          sum += dataArray[i];
         }
-        animationId = requestAnimationFrame(tick);
-      };
-
-      animationId = requestAnimationFrame(tick);
+        const avg = sum / dataArray.length;
+        const normalized = Math.min(1, Math.max(0, (avg - 8) / 52));
+        // Quantize to 5 discrete steps (0, 0.25, 0.5, 0.75, 1) to avoid redundant re-renders
+        const stepped = normalized < 0.12 ? 0 : Math.ceil(normalized * 4) / 4;
+        if (stepped !== lastQuantizedRef.current) {
+          lastQuantizedRef.current = stepped;
+          setQuantizedLevel(stepped);
+        }
+      }, 160);
     } catch {
-      setLevel(0);
+      if (lastQuantizedRef.current !== 0) {
+        lastQuantizedRef.current = 0;
+        setQuantizedLevel(0);
+      }
     }
 
     return () => {
-      if (animationId) cancelAnimationFrame(animationId);
+      if (intervalId) window.clearInterval(intervalId);
       try {
         source?.disconnect();
         analyser?.disconnect();
@@ -74,7 +85,7 @@ export function useAudioLevel(stream: MediaStream | null, isMuted: boolean): {
   }, [stream, isMuted]);
 
   return {
-    level,
-    isSpeaking: !isMuted && level > 0.14,
+    level: quantizedLevel,
+    isSpeaking: !isMuted && quantizedLevel >= 0.25,
   };
 }

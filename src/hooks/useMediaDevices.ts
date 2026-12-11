@@ -26,6 +26,12 @@ export function useMediaDevices() {
 
   const localStreamRef = useRef<MediaStream | null>(null);
   const screenStreamRef = useRef<MediaStream | null>(null);
+  const isMutedRef = useRef(isMuted);
+  const isCameraOffRef = useRef(isCameraOff);
+  const isInitializingRef = useRef(false);
+
+  isMutedRef.current = isMuted;
+  isCameraOffRef.current = isCameraOff;
 
   const refreshDevices = useCallback(async () => {
     if (!navigator.mediaDevices?.enumerateDevices) return;
@@ -62,6 +68,7 @@ export function useMediaDevices() {
 
   const initLocalMedia = useCallback(
     async (opts?: { audioDeviceId?: string; videoDeviceId?: string }) => {
+      if (isInitializingRef.current) return localStreamRef.current;
       if (!navigator.mediaDevices?.getUserMedia) {
         setMediaError('Este navegador não oferece suporte à captura de câmera e microfone.');
         setIsCameraOff(true);
@@ -69,6 +76,7 @@ export function useMediaDevices() {
         return null;
       }
 
+      isInitializingRef.current = true;
       setIsLoadingMedia(true);
       setMediaError(null);
 
@@ -88,7 +96,6 @@ export function useMediaDevices() {
           video: videoConstraint,
         });
       } catch {
-        // Fallback: try audio-only if camera is absent or denied
         try {
           stream = await navigator.mediaDevices.getUserMedia({
             audio: audioConstraint,
@@ -108,20 +115,21 @@ export function useMediaDevices() {
       if (stream) {
         stopLocalMedia();
         stream.getAudioTracks().forEach((t) => {
-          t.enabled = !isMuted;
+          t.enabled = !isMutedRef.current;
         });
         stream.getVideoTracks().forEach((t) => {
-          t.enabled = !isCameraOff;
+          t.enabled = !isCameraOffRef.current;
         });
         localStreamRef.current = stream;
         setLocalStream(stream);
       }
 
       await refreshDevices();
+      isInitializingRef.current = false;
       setIsLoadingMedia(false);
       return stream;
     },
-    [isCameraOff, isMuted, refreshDevices, stopLocalMedia],
+    [refreshDevices, stopLocalMedia],
   );
 
   const toggleMute = useCallback(() => {
@@ -138,7 +146,6 @@ export function useMediaDevices() {
 
   const toggleCamera = useCallback(async () => {
     if (!localStreamRef.current) {
-      // Attempt to initialize again if user enables camera
       const s = await initLocalMedia({
         audioDeviceId: selectedAudioInput || undefined,
         videoDeviceId: selectedVideoInput || undefined,

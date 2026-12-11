@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Captions,
   Check,
@@ -27,6 +27,23 @@ import { buildShareUrl, formatDuration } from '../utils/roomCode';
 import { BrandLogo } from './BrandLogo';
 import { MeetingSidebar, type SidebarTab } from './MeetingSidebar';
 import { ParticipantTile } from './ParticipantTile';
+
+const CallTimer = memo(function CallTimer() {
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setElapsedSeconds((prev) => prev + 1);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  return (
+    <span className="font-mono text-sm font-medium text-slate-200 tabular-nums">
+      {formatDuration(elapsedSeconds)}
+    </span>
+  );
+});
 
 const REACTION_EMOJIS = ['👍', '👏', '❤️', '🎉', '😂', '😮'];
 
@@ -88,7 +105,6 @@ export function MeetingRoom({
   const [showReactionsMenu, setShowReactionsMenu] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
-  const [elapsedSeconds, setElapsedSeconds] = useState(0);
 
   const prevMessageCountRef = useRef(0);
 
@@ -117,14 +133,6 @@ export function MeetingRoom({
     handRaised,
     enabled: true,
   });
-
-  // Meeting elapsed timer
-  useEffect(() => {
-    const timer = window.setInterval(() => {
-      setElapsedSeconds((prev) => prev + 1);
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, []);
 
   // Track unread chat messages when drawer is closed or on another tab
   useEffect(() => {
@@ -227,6 +235,10 @@ export function MeetingRoom({
       setSidebarOpen(true);
     }
   };
+
+  const handleTogglePin = useCallback((id: string) => {
+    setPinnedId((prev) => (prev === id ? null : id));
+  }, []);
 
   const handleToggleScreenShare = async () => {
     if (screenStream) {
@@ -341,7 +353,7 @@ export function MeetingRoom({
                   isLocal={spotlightParticipant.id === participantId}
                   isMirrored={isMirrorEnabled}
                   isPinned={pinnedId === spotlightParticipant.id}
-                  onTogglePin={(id) => setPinnedId((prev) => (prev === id ? null : id))}
+                  onTogglePin={handleTogglePin}
                   audioOutputDeviceId={selectedAudioOutput}
                 />
               </div>
@@ -358,7 +370,7 @@ export function MeetingRoom({
                         isLocal={p.id === participantId}
                         isMirrored={isMirrorEnabled}
                         isPinned={pinnedId === p.id}
-                        onTogglePin={(id) => setPinnedId((prev) => (prev === id ? null : id))}
+                        onTogglePin={handleTogglePin}
                         audioOutputDeviceId={selectedAudioOutput}
                         compact
                       />
@@ -380,7 +392,7 @@ export function MeetingRoom({
                   isLocal={p.id === participantId}
                   isMirrored={isMirrorEnabled}
                   isPinned={pinnedId === p.id}
-                  onTogglePin={(id) => setPinnedId((prev) => (prev === id ? null : id))}
+                  onTogglePin={handleTogglePin}
                   audioOutputDeviceId={selectedAudioOutput}
                 />
               ))}
@@ -481,9 +493,7 @@ export function MeetingRoom({
           <span className="text-slate-700" aria-hidden="true">
             ·
           </span>
-          <span className="font-mono text-sm font-medium text-slate-200 tabular-nums">
-            {formatDuration(elapsedSeconds)}
-          </span>
+          <CallTimer />
           <span className="text-slate-600" aria-hidden="true">
             |
           </span>

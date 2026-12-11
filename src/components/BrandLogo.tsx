@@ -41,6 +41,7 @@ export function BrandLogo({ size = 32, className = '' }: BrandLogoProps) {
       <img
         src="/assets/aistudio/Logo_913a9be4.jpeg"
         alt="Logo Rede Apostólica Atos"
+        decoding="async"
         referrerPolicy="no-referrer"
         onError={() => setImgError(true)}
         className="w-full h-full object-contain"

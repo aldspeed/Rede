@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Check,
@@ -15,6 +15,35 @@ import type { MediaDeviceLists } from '../hooks/useMediaDevices';
 import { useAudioLevel } from '../hooks/useAudioLevel';
 import { buildShareUrl, getInitials } from '../utils/roomCode';
 import { BrandLogo } from './BrandLogo';
+
+const MicLevelMeter = memo(function MicLevelMeter({
+  stream,
+  isMuted,
+}: {
+  stream: MediaStream | null;
+  isMuted: boolean;
+}) {
+  const { level: audioLevel } = useAudioLevel(stream, isMuted);
+
+  return (
+    <div className="flex items-center gap-2.5 min-w-0">
+      <div className="flex items-end gap-0.5 h-4" aria-label="Nível do microfone">
+        {[0.25, 0.5, 0.75, 1].map((threshold, idx) => (
+          <span
+            key={idx}
+            className={`w-1 rounded-full ${
+              !isMuted && audioLevel >= threshold ? 'bg-blue-400' : 'bg-white/25'
+            }`}
+            style={{ height: `${(idx + 1) * 4}px` }}
+          />
+        ))}
+      </div>
+      <span className="text-xs text-slate-200 truncate">
+        {isMuted ? 'Microfone desativado' : 'Microfone ativo'}
+      </span>
+    </div>
+  );
+});
 
 interface PreJoinLobbyProps {
   roomCode: string;
@@ -66,14 +95,14 @@ export function PreJoinLobby({
   const [copied, setCopied] = useState(false);
   const [nameError, setNameError] = useState<string | null>(null);
 
-  const { level: audioLevel } = useAudioLevel(localStream, isMuted);
-
   useEffect(() => {
     const el = videoRef.current;
     if (!el) return;
     if (localStream && !isCameraOff) {
-      el.srcObject = localStream;
-    } else {
+      if (el.srcObject !== localStream) {
+        el.srcObject = localStream;
+      }
+    } else if (el.srcObject !== null) {
       el.srcObject = null;
     }
   }, [localStream, isCameraOff]);
@@ -203,23 +232,7 @@ export function PreJoinLobby({
 
               {/* Bottom Scrim & Quick Media Controls */}
               <div className="absolute inset-x-0 bottom-0 p-4 bg-gradient-to-t from-black/80 via-black/40 to-transparent flex items-center justify-between gap-4">
-                {/* Audio Meter */}
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <div className="flex items-end gap-0.5 h-4" aria-label="Nível do microfone">
-                    {[0.15, 0.35, 0.55, 0.78].map((threshold, idx) => (
-                      <span
-                        key={idx}
-                        className={`w-1 rounded-full transition-colors ${
-                          !isMuted && audioLevel >= threshold ? 'bg-blue-400' : 'bg-white/25'
-                        }`}
-                        style={{ height: `${(idx + 1) * 4}px` }}
-                      />
-                    ))}
-                  </div>
-                  <span className="text-xs text-slate-200 truncate">
-                    {isMuted ? 'Microfone desativado' : 'Microfone ativo'}
-                  </span>
-                </div>
+                <MicLevelMeter stream={localStream} isMuted={isMuted} />
 
                 {/* Toggle Buttons */}
                 <div className="flex items-center gap-2.5">

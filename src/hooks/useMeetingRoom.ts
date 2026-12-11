@@ -63,12 +63,14 @@ export function useMeetingRoom({
   const localStreamRef = useRef<MediaStream | null>(localStream);
   const screenStreamRef = useRef<MediaStream | null>(screenStream);
   const mediaFlagsRef = useRef({ isMuted, isCameraOff, handRaised });
+  const identityRef = useRef({ displayName, avatarColor });
   const reconnectTimerRef = useRef<number | null>(null);
   const isUnmountedRef = useRef(false);
 
   localStreamRef.current = localStream;
   screenStreamRef.current = screenStream;
   mediaFlagsRef.current = { isMuted, isCameraOff, handRaised };
+  identityRef.current = { displayName, avatarColor };
 
   const sendWs = useCallback((msg: ClientWsMessage) => {
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
@@ -270,12 +272,12 @@ export function useMeetingRoom({
             roomCode,
             participant: {
               id: participantId,
-              name: displayName || 'Convidado',
+              name: identityRef.current.displayName || 'Convidado',
               isMuted: mediaFlagsRef.current.isMuted,
               isCameraOff: mediaFlagsRef.current.isCameraOff,
               isScreenSharing: Boolean(screenStreamRef.current),
               handRaised: mediaFlagsRef.current.handRaised,
-              avatarColor,
+              avatarColor: identityRef.current.avatarColor,
             },
           } satisfies ClientWsMessage),
         );
@@ -492,7 +494,7 @@ export function useMeetingRoom({
         closePeer(peerId);
       }
     };
-  }, [avatarColor, closePeer, displayName, enabled, getOrCreatePeer, participantId, roomCode, sendWs]);
+  }, [closePeer, enabled, getOrCreatePeer, participantId, roomCode, sendWs]);
 
   // Live Captions via Browser SpeechRecognition (pt-BR)
   useEffect(() => {

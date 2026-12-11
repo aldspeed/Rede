@@ -45,11 +45,11 @@ export function MeetingSidebar({
   const [draft, setDraft] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
   const [copiedLink, setCopiedLink] = useState(false);
-  const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const messagesContainerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (activeTab === 'chat') {
-      messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    if (activeTab === 'chat' && messagesContainerRef.current) {
+      messagesContainerRef.current.scrollTop = messagesContainerRef.current.scrollHeight;
     }
   }, [activeTab, messages.length]);
 
@@ -135,7 +135,7 @@ export function MeetingSidebar({
       {/* Chat Tab */}
       {activeTab === 'chat' && (
         <div className="flex-1 flex flex-col min-h-0">
-          <div className="flex-1 overflow-y-auto px-4 py-4 space-y-4">
+          <div ref={messagesContainerRef} className="flex-1 overflow-y-auto px-4 py-4 space-y-4">
             {messages.length === 0 ? (
               <div className="h-full flex flex-col items-center justify-center text-center px-4 py-8">
                 <p className="text-sm font-medium text-slate-300 mb-1">
@@ -166,7 +166,6 @@ export function MeetingSidebar({
                 );
               })
             )}
-            <div ref={messagesEndRef} />
           </div>
 
           <form
