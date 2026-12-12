@@ -108,7 +108,7 @@ export function BackgroundPicker({
         </p>
       )}
 
-      <div className="grid grid-cols-3 sm:grid-cols-4 gap-2.5">
+      <div className="grid grid-cols-3 sm:grid-cols-4 gap-2.5 max-h-64 overflow-y-auto pr-1">
         {BACKGROUND_OPTIONS.map((option) => {
           const isSelected = selectedId === option.id;
           return (

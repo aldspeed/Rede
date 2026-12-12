@@ -24,6 +24,36 @@ export const BACKGROUND_OPTIONS: BackgroundOption[] = [
     mode: 'blur-strong',
   },
   {
+    id: 'close-office',
+    label: 'Escritório Próximo',
+    mode: 'image',
+    imageUrl: '/src/assets/images/bg_close_office_1797109382752.jpg',
+  },
+  {
+    id: 'close-living',
+    label: 'Sala Aconchegante',
+    mode: 'image',
+    imageUrl: '/src/assets/images/bg_close_living_1797109383559.jpg',
+  },
+  {
+    id: 'close-garden',
+    label: 'Jardim de Perto',
+    mode: 'image',
+    imageUrl: '/src/assets/images/bg_close_garden_1797109383583.jpg',
+  },
+  {
+    id: 'close-study',
+    label: 'Cantinho de Estudo',
+    mode: 'image',
+    imageUrl: '/src/assets/images/bg_close_reading_nook_1797109383575.jpg',
+  },
+  {
+    id: 'close-brick',
+    label: 'Estúdio Tijolinhos',
+    mode: 'image',
+    imageUrl: '/src/assets/images/bg_close_brick_loft_1797109383766.jpg',
+  },
+  {
     id: 'fellowship',
     label: 'Sala de Comunhão',
     mode: 'image',
@@ -37,7 +67,7 @@ export const BACKGROUND_OPTIONS: BackgroundOption[] = [
   },
   {
     id: 'office',
-    label: 'Escritório em Casa',
+    label: 'Escritório Amplo',
     mode: 'image',
     imageUrl: '/src/assets/images/bg_real_escritorio_1797109171208.jpg',
   },
