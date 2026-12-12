@@ -700,6 +700,7 @@ export function useMediaDevices() {
         audioDeviceId: deviceId,
         videoDeviceId: selectedVideoInput || undefined,
         preserveCameraState: true,
+        preserveMuteState: true,
       });
     },
     [acquireAudioTrackOnly, initLocalMedia, refreshDevices, selectedVideoInput],
@@ -818,6 +819,7 @@ export function useMediaDevices() {
   }, [micPermissionBlocked, refreshDevices]);
 
   const forceMute = useCallback(() => {
+    isMutedRef.current = true;
     setIsMuted(true);
     localStreamRef.current?.getAudioTracks().forEach((t) => {
       t.enabled = false;

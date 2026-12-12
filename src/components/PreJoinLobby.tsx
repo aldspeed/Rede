@@ -25,6 +25,7 @@ import {
   computeRoomPasswordVerifier,
   generateRandomHex,
   saveVerifiedProofForRoom,
+  sha256Hex,
   timingSafeEqualHex,
 } from '../utils/roomAuth';
 import { buildShareUrl, getInitials } from '../utils/roomCode';
@@ -193,6 +194,7 @@ export function PreJoinLobby({
       if (!shouldUpdate) return;
       const next: RoomAccessState = {
         hostId: incoming.hostId ?? prev?.hostId ?? null,
+        hostTokenHash: incoming.hostTokenHash ?? prev?.hostTokenHash,
         accessMode: incoming.accessMode === 'password' ? 'password' : 'open',
         allowParticipantUnmute: incoming.allowParticipantUnmute !== false,
         passwordSalt: incoming.passwordSalt,
@@ -243,6 +245,7 @@ export function PreJoinLobby({
           if (data.exists || data.accessMode === 'password' || data.hostId) {
             adoptAccess({
               hostId: data.hostId,
+              hostTokenHash: data.hostTokenHash,
               accessMode: data.accessMode,
               allowParticipantUnmute: data.allowParticipantUnmute,
               passwordSalt: data.passwordSalt,
@@ -370,6 +373,7 @@ export function PreJoinLobby({
     onClearJoinError?.();
 
     if (effectiveIsAdmin) {
+      const computedHostTokenHash = hostToken ? await sha256Hex(hostToken) : remoteAccess?.hostTokenHash;
       if (creatorAccessMode === 'password') {
         const cleanPass = creatorPassword.trim();
         if (!cleanPass) {
@@ -382,6 +386,7 @@ export function PreJoinLobby({
           const verifier = await computeRoomPasswordVerifier(roomCode, salt, cleanPass);
           const initialRoomAccess: RoomAccessState = {
             hostId: participantId,
+            hostTokenHash: computedHostTokenHash,
             accessMode: 'password',
             allowParticipantUnmute: true,
             passwordSalt: salt,
@@ -395,6 +400,7 @@ export function PreJoinLobby({
             body: JSON.stringify({
               participantId,
               hostToken: hostToken || undefined,
+              hostTokenHash: computedHostTokenHash,
               accessMode: 'password',
               passwordSalt: salt,
               passwordVerifier: verifier,
@@ -409,6 +415,7 @@ export function PreJoinLobby({
 
       const initialRoomAccess: RoomAccessState = {
         hostId: participantId,
+        hostTokenHash: computedHostTokenHash,
         accessMode: 'open',
         allowParticipantUnmute: remoteAccess?.allowParticipantUnmute ?? true,
         version: Math.max((remoteAccess?.version ?? 0) + 1, 1),

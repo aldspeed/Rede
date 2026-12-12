@@ -38,6 +38,7 @@ export type RoomAccessMode = 'open' | 'password';
 
 export interface RoomAccessState {
   hostId: string | null;
+  hostTokenHash?: string;
   accessMode: RoomAccessMode;
   allowParticipantUnmute: boolean;
   passwordSalt?: string;
@@ -52,6 +53,7 @@ export interface RoomSummary {
   participantCount: number;
   participants: Array<{ id: string; name: string; avatarColor: string }>;
   hostId: string | null;
+  hostTokenHash?: string;
   accessMode: RoomAccessMode;
   allowParticipantUnmute: boolean;
   passwordSalt?: string;

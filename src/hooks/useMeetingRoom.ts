@@ -13,6 +13,7 @@ import type {
 import {
   computeRoomPasswordVerifier,
   generateRandomHex,
+  sha256Hex,
   timingSafeEqualHex,
 } from '../utils/roomAuth';
 
@@ -82,6 +83,7 @@ type BrowserBusPacket =
       targetId?: string;
       byName: string;
       reason: 'single' | 'all' | 'locked';
+      roomAccess?: RoomAccessState;
     }
   | {
       kind: 'host:kick';
@@ -89,6 +91,7 @@ type BrowserBusPacket =
       targetId: string;
       byName: string;
       reason: string;
+      roomAccess?: RoomAccessState;
     }
   | {
       kind: 'participant:updated';
@@ -256,17 +259,54 @@ export function useMeetingRoom({
     }
   }, []);
 
+  useEffect(() => {
+    if (!isCreator || !hostToken) return;
+    let active = true;
+    void sha256Hex(hostToken).then((hash) => {
+      if (!active) return;
+      const cur = roomAccessRef.current;
+      if (cur.hostId === participantId && cur.hostTokenHash === hash) return;
+      if (!cur.hostId || cur.hostId === participantId || !cur.hostTokenHash) {
+        const next: RoomAccessState = {
+          ...cur,
+          hostId: participantId,
+          hostTokenHash: hash,
+          version: Math.max(cur.version, 1),
+          updatedAt: Date.now(),
+        };
+        roomAccessRef.current = next;
+        setRoomAccess(next);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [hostToken, isCreator, participantId]);
+
   const applyRoomAccessUpdate = useCallback(
     (incoming?: RoomAccessState | null, fromSenderId?: string) => {
       if (!incoming) return;
       const current = roomAccessRef.current;
 
-      // Reject unauthorized room access changes from non-host senders
-      if (fromSenderId && current.hostId && fromSenderId !== current.hostId) {
+      const incomingHasHash = Boolean(incoming.hostTokenHash);
+      const currentHasHash = Boolean(current.hostTokenHash);
+      const verifiedOverride = incomingHasHash && !currentHasHash && Boolean(incoming.hostId);
+
+      // Reject unauthorized room access changes from non-host senders unless verified creator overrides unverified state
+      if (
+        !verifiedOverride &&
+        fromSenderId &&
+        current.hostId &&
+        fromSenderId !== current.hostId
+      ) {
+        return;
+      }
+      if (currentHasHash && !incomingHasHash && incoming.hostId !== current.hostId) {
         return;
       }
 
       const shouldAdopt =
+        verifiedOverride ||
         incoming.version > current.version ||
         (!current.hostId && Boolean(incoming.hostId)) ||
         (incoming.version === current.version && incoming.updatedAt > current.updatedAt);
@@ -298,11 +338,26 @@ export function useMeetingRoom({
         sawOpenRoomInSessionRef.current = true;
       }
 
-      roomAccessRef.current = incoming;
-      setRoomAccess(incoming);
+      const merged: RoomAccessState = {
+        ...incoming,
+        hostTokenHash: incoming.hostTokenHash ?? (incoming.hostId === current.hostId ? current.hostTokenHash : undefined),
+      };
+      roomAccessRef.current = merged;
+      setRoomAccess(merged);
 
-      if (!amHost && incoming.allowParticipantUnmute === false && !mediaFlagsRef.current.isMuted) {
+      if (!amHost && merged.allowParticipantUnmute === false && !mediaFlagsRef.current.isMuted) {
         onForceMuteRef.current?.();
+        localStreamRef.current?.getAudioTracks().forEach((t) => {
+          t.enabled = false;
+        });
+        for (const peer of peersRef.current.values()) {
+          for (const sender of peer.pc.getSenders()) {
+            if (sender.track && sender.track.kind === 'audio') {
+              sender.track.enabled = false;
+            }
+          }
+        }
+        mediaFlagsRef.current = { ...mediaFlagsRef.current, isMuted: true };
         showAdminNotice('O administrador bloqueou o uso do microfone nesta sala.');
       }
     },
@@ -357,6 +412,29 @@ export function useMeetingRoom({
       }
     }
   }, []);
+
+  const executeForceMute = useCallback(() => {
+    mediaFlagsRef.current = { ...mediaFlagsRef.current, isMuted: true };
+    onForceMuteRef.current?.();
+    localStreamRef.current?.getAudioTracks().forEach((t) => {
+      t.enabled = false;
+    });
+    for (const peer of peersRef.current.values()) {
+      for (const sender of peer.pc.getSenders()) {
+        if (sender.track && sender.track.kind === 'audio') {
+          sender.track.enabled = false;
+        }
+      }
+    }
+    sendSignal({
+      type: 'media:update',
+      isMuted: true,
+      isCameraOff: mediaFlagsRef.current.isCameraOff,
+      isScreenSharing: Boolean(screenStreamRef.current),
+      handRaised: mediaFlagsRef.current.handRaised,
+    });
+    void reconcileParticipantsRef.current();
+  }, [sendSignal]);
 
   const attachLocalTracksToPeer = useCallback((pc: RTCPeerConnection) => {
     const activeVideoTrack =
@@ -655,10 +733,10 @@ export function useMeetingRoom({
   useEffect(() => {
     if (!enabled) return;
     if (!isAdmin && !roomAccess.allowParticipantUnmute && !isMuted) {
-      onForceMuteRef.current?.();
+      executeForceMute();
       showAdminNotice('O administrador bloqueou a reativação de microfone.');
     }
-  }, [enabled, isAdmin, isMuted, roomAccess.allowParticipantUnmute, showAdminNotice]);
+  }, [enabled, executeForceMute, isAdmin, isMuted, roomAccess.allowParticipantUnmute, showAdminNotice]);
 
   // Handle incoming server or browser-MQTT events uniformly
   const handleServerEventRef = useRef<(msg: ServerWsMessage) => Promise<void>>(async () => {});
@@ -698,7 +776,7 @@ export function useMeetingRoom({
     }
 
     if (msg.type === 'host:muted') {
-      onForceMuteRef.current?.();
+      executeForceMute();
       if (msg.reason === 'all') {
         showAdminNotice(`${msg.byName} silenciou todos os microfones.`);
       } else if (msg.reason === 'locked') {
@@ -850,8 +928,10 @@ export function useMeetingRoom({
     let pendingMqttPackets: BrowserBusPacket[] = [];
 
     const publishBrowserPacket = (pkt: BrowserBusPacket) => {
+      const qos: 0 | 1 =
+        pkt.kind === 'host:mute' || pkt.kind === 'host:kick' || pkt.kind === 'room:access' ? 1 : 0;
       if (mqttClient && mqttClient.connected) {
-        mqttClient.publish(roomTopic, JSON.stringify(pkt), { qos: 0 });
+        mqttClient.publish(roomTopic, JSON.stringify(pkt), { qos });
       } else if (pkt.kind !== 'heartbeat' && pkt.kind !== 'lobby:peek') {
         pendingMqttPackets.push(pkt);
         if (pendingMqttPackets.length > 80) {
@@ -1098,11 +1178,14 @@ export function useMeetingRoom({
         }
 
         if (pkt.kind === 'host:mute') {
+          if (pkt.roomAccess) {
+            applyRoomAccessUpdate(pkt.roomAccess, pkt.senderId);
+          }
           if (roomAccessRef.current.hostId && pkt.senderId !== roomAccessRef.current.hostId) {
             return;
           }
           if (!pkt.targetId || pkt.targetId === participantId) {
-            onForceMuteRef.current?.();
+            executeForceMute();
             if (pkt.reason === 'all') {
               showAdminNotice(`${pkt.byName} silenciou todos os microfones.`);
             } else if (pkt.reason === 'locked') {
@@ -1115,6 +1198,9 @@ export function useMeetingRoom({
         }
 
         if (pkt.kind === 'host:kick') {
+          if (pkt.roomAccess) {
+            applyRoomAccessUpdate(pkt.roomAccess, pkt.senderId);
+          }
           if (roomAccessRef.current.hostId && pkt.senderId !== roomAccessRef.current.hostId) {
             return;
           }
@@ -1464,7 +1550,7 @@ export function useMeetingRoom({
         closePeer(peerId);
       }
     };
-  }, [applyRoomAccessUpdate, buildSelfParticipant, closePeer, enabled, getOrCreatePeer, participantId, roomCode, showAdminNotice, syncConnectionBadge]);
+  }, [applyRoomAccessUpdate, buildSelfParticipant, closePeer, enabled, executeForceMute, getOrCreatePeer, participantId, roomCode, showAdminNotice, syncConnectionBadge]);
 
   // Live Captions via Browser SpeechRecognition (pt-BR)
   useEffect(() => {
@@ -1622,6 +1708,7 @@ export function useMeetingRoom({
         targetId,
         byName: adminName,
         reason: 'single',
+        roomAccess: roomAccessRef.current,
       });
       // Optimistically reflect muted icon on local host UI
       const remoteEntry = mqttParticipantsRef.current.get(targetId);
@@ -1652,6 +1739,7 @@ export function useMeetingRoom({
       senderId: participantId,
       byName: adminName,
       reason: 'all',
+      roomAccess: roomAccessRef.current,
     });
     for (const [id, entry] of mqttParticipantsRef.current.entries()) {
       if (id !== participantId) {
@@ -1698,6 +1786,7 @@ export function useMeetingRoom({
           senderId: participantId,
           byName: adminName,
           reason: 'locked',
+          roomAccess: nextAccess,
         });
       }
     },
@@ -1777,6 +1866,7 @@ export function useMeetingRoom({
         targetId,
         byName: adminName,
         reason: 'Você foi removido desta sala pelo administrador.',
+        roomAccess: roomAccessRef.current,
       });
       mqttParticipantsRef.current.delete(targetId);
       serverParticipantsRef.current.delete(targetId);
