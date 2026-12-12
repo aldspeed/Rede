@@ -13,7 +13,6 @@ import {
   MicOff,
   RefreshCw,
   ShieldCheck,
-  SwitchCamera,
   Video,
   VideoOff,
   Users,
@@ -96,7 +95,6 @@ interface PreJoinLobbyProps {
   onUploadCustomBackground: (dataUrl: string) => void;
   onToggleMute: () => void;
   onToggleCamera: () => void;
-  onSwitchFacingMode: () => void;
   onSelectAudioInput: (deviceId: string) => void;
   onSelectVideoInput: (deviceId: string) => void;
   onRetryMedia: () => void;
@@ -134,7 +132,6 @@ export function PreJoinLobby({
   onUploadCustomBackground,
   onToggleMute,
   onToggleCamera,
-  onSwitchFacingMode,
   onSelectAudioInput,
   onSelectVideoInput,
   onRetryMedia,
@@ -639,16 +636,6 @@ export function PreJoinLobby({
                     ) : (
                       <Video className="w-5 h-5" />
                     )}
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={onSwitchFacingMode}
-                    aria-label="Alternar câmera frontal e traseira"
-                    title="Alternar câmera frontal/traseira"
-                    className="w-11 h-11 rounded-full flex items-center justify-center bg-slate-800/90 hover:bg-slate-700 text-white border border-white/15 transition-colors cursor-pointer"
-                  >
-                    <SwitchCamera className="w-5 h-5" />
                   </button>
 
                   <button

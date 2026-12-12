@@ -20,7 +20,6 @@ import {
   Settings,
   ShieldCheck,
   Smile,
-  SwitchCamera,
   Users,
   Video,
   VideoOff,
@@ -34,6 +33,7 @@ import { BackgroundPicker } from './BackgroundPicker';
 import { BrandLogo } from './BrandLogo';
 import { MeetingSidebar, type SidebarTab } from './MeetingSidebar';
 import { ParticipantTile } from './ParticipantTile';
+import { RoomAccessControlPanel } from './RoomAccessControlPanel';
 
 const CallTimer = memo(function CallTimer() {
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
@@ -85,7 +85,6 @@ interface MeetingRoomProps {
   onToggleMute: () => void;
   onForceMute: () => void;
   onToggleCamera: () => void;
-  onSwitchFacingMode: () => void;
   onStartScreenShare: () => Promise<MediaStream | null>;
   onStopScreenShare: () => void;
   mediaError: string | null;
@@ -128,7 +127,6 @@ export function MeetingRoom({
   onToggleMute,
   onForceMute,
   onToggleCamera,
-  onSwitchFacingMode,
   onStartScreenShare,
   onStopScreenShare,
   mediaError,
@@ -686,7 +684,7 @@ export function MeetingRoom({
       </div>
 
       {/* Bottom Control Dock */}
-      <footer className="h-20 px-4 sm:px-6 border-t border-slate-800/80 bg-[#0F172A] flex items-center justify-between gap-4 shrink-0">
+      <footer className="h-20 px-2.5 sm:px-6 border-t border-slate-800/80 bg-[#0F172A] flex items-center justify-between gap-2 sm:gap-4 shrink-0">
         {/* Left: Brand, Timer & Code */}
         <div className="hidden md:flex items-center gap-3 min-w-0">
           <span className="inline-flex items-center gap-1.5 font-display text-xs font-semibold text-slate-200 whitespace-nowrap">
@@ -704,7 +702,7 @@ export function MeetingRoom({
         </div>
 
         {/* Center: Primary Call Controls */}
-        <div className="flex items-center justify-center gap-2 sm:gap-2.5 flex-1 md:flex-initial">
+        <div className="flex items-center justify-center gap-1.5 sm:gap-2.5 flex-1 md:flex-initial">
           <button
             type="button"
             onClick={handleToggleMuteClick}
@@ -723,7 +721,7 @@ export function MeetingRoom({
                   ? 'Ativar microfone (M)'
                   : 'Desativar microfone (M)'
             }
-            className={`w-11 h-11 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
+            className={`w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
               isMuted
                 ? 'bg-red-600 hover:bg-red-700 text-white'
                 : 'bg-slate-800 hover:bg-slate-700 text-slate-100'
@@ -743,7 +741,7 @@ export function MeetingRoom({
             onClick={onToggleCamera}
             aria-label={isCameraOff ? 'Ligar câmera (V)' : 'Desligar câmera (V)'}
             title={isCameraOff ? 'Ligar câmera (V)' : 'Desligar câmera (V)'}
-            className={`w-11 h-11 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
+            className={`w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
               isCameraOff
                 ? 'bg-red-600 hover:bg-red-700 text-white'
                 : 'bg-slate-800 hover:bg-slate-700 text-slate-100'
@@ -754,28 +752,10 @@ export function MeetingRoom({
 
           <button
             type="button"
-            onClick={handleToggleScreenShare}
-            aria-label={screenStream ? 'Parar compartilhamento de tela' : 'Compartilhar tela'}
-            title={screenStream ? 'Parar apresentação' : 'Compartilhar tela'}
-            className={`w-11 h-11 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
-              screenStream
-                ? 'bg-blue-600 hover:bg-blue-700 text-white'
-                : 'bg-slate-800 hover:bg-slate-700 text-slate-100'
-            }`}
-          >
-            {screenStream ? (
-              <MonitorOff className="w-5 h-5" />
-            ) : (
-              <MonitorUp className="w-5 h-5" />
-            )}
-          </button>
-
-          <button
-            type="button"
             onClick={() => setHandRaised((prev) => !prev)}
             aria-label={handRaised ? 'Baixar a mão (H)' : 'Levantar a mão (H)'}
             title={handRaised ? 'Baixar a mão (H)' : 'Levantar a mão (H)'}
-            className={`w-11 h-11 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
+            className={`w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
               handRaised
                 ? 'bg-amber-500 hover:bg-amber-600 text-slate-950'
                 : 'bg-slate-800 hover:bg-slate-700 text-slate-100'
@@ -791,7 +771,7 @@ export function MeetingRoom({
               onClick={() => setShowReactionsMenu((prev) => !prev)}
               aria-label="Enviar reação"
               title="Enviar reação"
-              className={`w-11 h-11 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
+              className={`w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
                 showReactionsMenu
                   ? 'bg-blue-600 text-white'
                   : 'bg-slate-800 hover:bg-slate-700 text-slate-100'
@@ -835,20 +815,10 @@ export function MeetingRoom({
 
           <button
             type="button"
-            onClick={onSwitchFacingMode}
-            aria-label="Alternar câmera frontal e traseira"
-            title="Alternar câmera frontal/traseira"
-            className="flex sm:hidden w-11 h-11 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-100 items-center justify-center transition-colors cursor-pointer"
-          >
-            <SwitchCamera className="w-5 h-5" />
-          </button>
-
-          <button
-            type="button"
             onClick={() => setShowBackgroundsModal(true)}
             aria-label="Ambientes de fundo"
             title="Ambientes de fundo"
-            className={`w-11 h-11 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
+            className={`w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
               showBackgroundsModal || selectedBackgroundId !== 'none'
                 ? 'bg-blue-600 hover:bg-blue-700 text-white'
                 : 'bg-slate-800 hover:bg-slate-700 text-slate-100'
@@ -859,10 +829,34 @@ export function MeetingRoom({
 
           <button
             type="button"
+            onClick={() => openDrawer('chat')}
+            aria-label="Chat da reunião"
+            title="Chat da reunião (C)"
+            className={`relative w-10 h-10 sm:w-auto sm:px-3.5 sm:h-11 rounded-full flex items-center justify-center gap-1.5 text-xs font-semibold transition-colors cursor-pointer ${
+              sidebarOpen && sidebarTab === 'chat'
+                ? 'bg-blue-600 hover:bg-blue-700 text-white'
+                : 'bg-slate-800 hover:bg-slate-700 text-slate-100'
+            }`}
+          >
+            <MessageSquare className="w-5 h-5 sm:w-4 sm:h-4" aria-hidden="true" />
+            <span className="hidden sm:inline">Chat</span>
+            {unreadChat > 0 && (
+              <span className="absolute -top-1 -right-1 sm:static px-1.5 py-0.5 text-[10px] font-bold bg-blue-500 text-white rounded-full tabular-nums">
+                {unreadChat}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
             onClick={() => setShowSettingsModal(true)}
-            aria-label="Configurações de áudio e vídeo"
-            title="Configurações de áudio e vídeo"
-            className="hidden sm:flex w-11 h-11 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-100 items-center justify-center transition-colors cursor-pointer"
+            aria-label="Configurações"
+            title="Configurações"
+            className={`relative w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
+              showSettingsModal || screenStream
+                ? 'bg-blue-600 hover:bg-blue-700 text-white'
+                : 'bg-slate-800 hover:bg-slate-700 text-slate-100'
+            }`}
           >
             <Settings className="w-5 h-5" />
           </button>
@@ -872,7 +866,7 @@ export function MeetingRoom({
             onClick={onLeave}
             aria-label="Sair da chamada"
             title="Sair da chamada"
-            className="px-4 h-11 rounded-full bg-red-600 hover:bg-red-700 text-white flex items-center justify-center gap-2 text-sm font-semibold transition-colors cursor-pointer ml-1"
+            className="w-10 h-10 sm:w-auto sm:px-4 sm:h-11 rounded-full bg-red-600 hover:bg-red-700 text-white flex items-center justify-center gap-2 text-sm font-semibold transition-colors cursor-pointer ml-0.5 sm:ml-1"
           >
             <PhoneOff className="w-4 h-4" aria-hidden="true" />
             <span className="hidden sm:inline">Sair</span>
@@ -886,7 +880,7 @@ export function MeetingRoom({
             onClick={() => openDrawer('participants')}
             aria-label="Participantes"
             title="Participantes"
-            className={`h-10 px-3 rounded-xl flex items-center gap-1.5 text-xs font-medium transition-colors cursor-pointer tabular-nums ${
+            className={`h-10 px-2.5 sm:px-3 rounded-xl flex items-center gap-1.5 text-xs font-medium transition-colors cursor-pointer tabular-nums ${
               sidebarOpen && sidebarTab === 'participants'
                 ? 'bg-blue-600 text-white'
                 : 'bg-slate-800/80 hover:bg-slate-800 text-slate-200'
@@ -898,30 +892,10 @@ export function MeetingRoom({
 
           <button
             type="button"
-            onClick={() => openDrawer('chat')}
-            aria-label="Chat da reunião"
-            title="Chat da reunião (C)"
-            className={`relative h-10 px-3 rounded-xl flex items-center gap-1.5 text-xs font-medium transition-colors cursor-pointer ${
-              sidebarOpen && sidebarTab === 'chat'
-                ? 'bg-blue-600 text-white'
-                : 'bg-slate-800/80 hover:bg-slate-800 text-slate-200'
-            }`}
-          >
-            <MessageSquare className="w-4 h-4" aria-hidden="true" />
-            <span className="hidden sm:inline">Chat</span>
-            {unreadChat > 0 && (
-              <span className="px-1.5 py-0.5 text-[10px] font-bold bg-blue-500 text-white rounded-full tabular-nums">
-                {unreadChat}
-              </span>
-            )}
-          </button>
-
-          <button
-            type="button"
             onClick={() => openDrawer('details')}
             aria-label="Detalhes da sala"
             title="Detalhes da sala"
-            className={`w-10 h-10 rounded-xl flex items-center justify-center transition-colors cursor-pointer ${
+            className={`hidden sm:flex w-10 h-10 rounded-xl items-center justify-center transition-colors cursor-pointer ${
               sidebarOpen && sidebarTab === 'details'
                 ? 'bg-blue-600 text-white'
                 : 'bg-slate-800/80 hover:bg-slate-800 text-slate-200'
@@ -932,7 +906,7 @@ export function MeetingRoom({
         </div>
       </footer>
 
-      {/* Device & Preferences Modal */}
+      {/* Configuration Menu Modal */}
       {showSettingsModal && (
         <div
           role="dialog"
@@ -940,10 +914,10 @@ export function MeetingRoom({
           aria-labelledby="settings-modal-title"
           className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4"
         >
-          <div className="w-full max-w-md rounded-2xl bg-slate-900 border border-slate-800 p-6 space-y-5">
+          <div className="w-full max-w-md rounded-2xl bg-slate-900 border border-slate-800 p-5 sm:p-6 space-y-5 max-h-[90dvh] overflow-y-auto">
             <div className="flex items-center justify-between">
               <h2 id="settings-modal-title" className="font-display text-lg font-bold text-white">
-                Configurações da chamada
+                Configurações
               </h2>
               <button
                 type="button"
@@ -955,7 +929,62 @@ export function MeetingRoom({
               </button>
             </div>
 
-            <div className="space-y-4">
+            {/* Screen Share Section (All Users) */}
+            <div className="space-y-2.5">
+              <span className="block text-xs font-semibold text-slate-300">
+                Transmissão de tela
+              </span>
+              <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 space-y-3">
+                <p className="text-xs text-slate-400 leading-relaxed">
+                  {screenStream
+                    ? 'Sua tela está sendo transmitida para todos os participantes da sala.'
+                    : 'Compartilhe sua tela, janela ou guia com os participantes da reunião.'}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void (async () => {
+                      await handleToggleScreenShare();
+                      setShowSettingsModal(false);
+                    })();
+                  }}
+                  className={`w-full py-2.5 px-3.5 rounded-lg text-xs font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer ${
+                    screenStream
+                      ? 'bg-red-600 hover:bg-red-700 text-white'
+                      : 'bg-blue-600 hover:bg-blue-700 text-white'
+                  }`}
+                >
+                  {screenStream ? (
+                    <>
+                      <MonitorOff className="w-4 h-4" aria-hidden="true" />
+                      <span>Parar transmissão de tela</span>
+                    </>
+                  ) : (
+                    <>
+                      <MonitorUp className="w-4 h-4" aria-hidden="true" />
+                      <span>Transmitir tela</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+
+            {/* Room Access Control Section (Room Admin Only) */}
+            {isAdmin && (
+              <div className="pt-4 border-t border-slate-800">
+                <RoomAccessControlPanel
+                  roomAccess={roomAccess}
+                  onUpdateRoomAccess={updateRoomAccess}
+                  title="Controle de acesso"
+                />
+              </div>
+            )}
+
+            {/* Audio, Video & Preferences */}
+            <div className="pt-4 border-t border-slate-800 space-y-4">
+              <span className="block text-xs font-semibold text-slate-300">
+                Áudio, vídeo e preferências
+              </span>
               <div>
                 <label
                   htmlFor="modal-mic-select"
