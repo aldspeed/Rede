@@ -10,7 +10,14 @@ import { HomeView } from './components/HomeView';
 import { MeetingRoom } from './components/MeetingRoom';
 import { PreJoinLobby } from './components/PreJoinLobby';
 import { useMediaDevices } from './hooks/useMediaDevices';
+import { useVirtualBackground } from './hooks/useVirtualBackground';
 import type { RecentRoomRecord } from './types/meeting';
+import {
+  loadCustomBackgroundUrl,
+  loadSavedBackgroundId,
+  saveBackgroundId,
+  saveCustomBackgroundUrl,
+} from './utils/backgrounds';
 import {
   getAvatarColor,
   getParticipantId,
@@ -40,6 +47,10 @@ export default function App() {
   const [displayName, setDisplayName] = useState<string>(() => loadSavedName());
   const [recentRooms, setRecentRooms] = useState<RecentRoomRecord[]>(() => loadRecentRooms());
   const [isCreating, setIsCreating] = useState(false);
+  const [selectedBackgroundId, setSelectedBackgroundId] = useState<string>(() => loadSavedBackgroundId());
+  const [customBackgroundUrl, setCustomBackgroundUrl] = useState<string | null>(() =>
+    loadCustomBackgroundUrl(),
+  );
 
   const participantId = useMemo(() => getParticipantId(), []);
   const avatarColor = useMemo(() => getAvatarColor(participantId), [participantId]);
@@ -71,6 +82,27 @@ export default function App() {
     changeAudioInput,
     changeVideoInput,
   } = useMediaDevices();
+
+  const {
+    effectiveStream,
+    isInitializingBg,
+    bgError,
+  } = useVirtualBackground({
+    rawStream: localStream,
+    isCameraOff,
+    backgroundId: selectedBackgroundId,
+    customImageUrl: customBackgroundUrl,
+  });
+
+  const handleSelectBackground = useCallback((id: string) => {
+    setSelectedBackgroundId(id);
+    saveBackgroundId(id);
+  }, []);
+
+  const handleUploadCustomBackground = useCallback((dataUrl: string) => {
+    setCustomBackgroundUrl(dataUrl);
+    saveCustomBackgroundUrl(dataUrl);
+  }, []);
 
   const lobbyInitAttemptedRef = useRef(false);
 
@@ -195,7 +227,7 @@ export default function App() {
         displayName={displayName}
         onDisplayNameChange={setDisplayName}
         avatarColor={avatarColor}
-        localStream={localStream}
+        localStream={effectiveStream}
         isMuted={isMuted}
         isCameraOff={isCameraOff}
         isMirrorEnabled={isMirrorEnabled}
@@ -207,6 +239,12 @@ export default function App() {
         devices={devices}
         selectedAudioInput={selectedAudioInput}
         selectedVideoInput={selectedVideoInput}
+        selectedBackgroundId={selectedBackgroundId}
+        customBackgroundUrl={customBackgroundUrl}
+        isInitializingBg={isInitializingBg}
+        bgError={bgError}
+        onSelectBackground={handleSelectBackground}
+        onUploadCustomBackground={handleUploadCustomBackground}
         onToggleMute={() => {
           void toggleMute();
         }}
@@ -294,7 +332,7 @@ export default function App() {
       participantId={participantId}
       displayName={displayName || 'Convidado'}
       avatarColor={avatarColor}
-      localStream={localStream}
+      localStream={effectiveStream}
       screenStream={screenStream}
       isMuted={isMuted}
       isCameraOff={isCameraOff}
@@ -304,6 +342,12 @@ export default function App() {
       selectedAudioInput={selectedAudioInput}
       selectedVideoInput={selectedVideoInput}
       selectedAudioOutput={selectedAudioOutput}
+      selectedBackgroundId={selectedBackgroundId}
+      customBackgroundUrl={customBackgroundUrl}
+      isInitializingBg={isInitializingBg}
+      bgError={bgError}
+      onSelectBackground={handleSelectBackground}
+      onUploadCustomBackground={handleUploadCustomBackground}
       onSelectAudioInput={(id) => {
         void changeAudioInput(id);
       }}

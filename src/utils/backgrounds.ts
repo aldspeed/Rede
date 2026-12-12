@@ -1,0 +1,129 @@
+export type BackgroundMode = 'none' | 'blur-light' | 'blur-strong' | 'image' | 'custom';
+
+export interface BackgroundOption {
+  id: string;
+  label: string;
+  mode: BackgroundMode;
+  imageUrl?: string;
+}
+
+export const BACKGROUND_OPTIONS: BackgroundOption[] = [
+  {
+    id: 'none',
+    label: 'Sem fundo',
+    mode: 'none',
+  },
+  {
+    id: 'blur-light',
+    label: 'Desfoque leve',
+    mode: 'blur-light',
+  },
+  {
+    id: 'blur-strong',
+    label: 'Desfoque intenso',
+    mode: 'blur-strong',
+  },
+  {
+    id: 'fellowship',
+    label: 'Sala de Comunhão',
+    mode: 'image',
+    imageUrl: '/src/assets/images/bg_fellowship_hall_1797108769864.jpg',
+  },
+  {
+    id: 'library',
+    label: 'Biblioteca de Estudo',
+    mode: 'image',
+    imageUrl: '/src/assets/images/bg_study_library_1797108769732.jpg',
+  },
+  {
+    id: 'living',
+    label: 'Sala Aconchegante',
+    mode: 'image',
+    imageUrl: '/src/assets/images/bg_modern_living_1797108768328.jpg',
+  },
+  {
+    id: 'garden',
+    label: 'Jardim Tranquilo',
+    mode: 'image',
+    imageUrl: '/src/assets/images/bg_peaceful_garden_1797108768620.jpg',
+  },
+  {
+    id: 'studio',
+    label: 'Estúdio Claro',
+    mode: 'image',
+    imageUrl: '/src/assets/images/bg_minimal_studio_1797108769407.jpg',
+  },
+];
+
+const BG_ID_KEY = 'vertice_meet_background_id';
+const CUSTOM_BG_KEY = 'vertice_meet_custom_background';
+
+export function loadSavedBackgroundId(): string {
+  try {
+    const saved = localStorage.getItem(BG_ID_KEY);
+    if (!saved) return 'none';
+    if (saved === 'custom') return loadCustomBackgroundUrl() ? 'custom' : 'none';
+    if (BACKGROUND_OPTIONS.some((o) => o.id === saved)) return saved;
+    return 'none';
+  } catch {
+    return 'none';
+  }
+}
+
+export function saveBackgroundId(id: string): void {
+  try {
+    localStorage.setItem(BG_ID_KEY, id);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function loadCustomBackgroundUrl(): string | null {
+  try {
+    return localStorage.getItem(CUSTOM_BG_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function saveCustomBackgroundUrl(dataUrl: string | null): void {
+  try {
+    if (dataUrl) {
+      localStorage.setItem(CUSTOM_BG_KEY, dataUrl);
+    } else {
+      localStorage.removeItem(CUSTOM_BG_KEY);
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export async function resizeUploadedBackground(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Falha ao ler a imagem selecionada.'));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error('Formato de imagem inválido.'));
+      img.onload = () => {
+        const maxW = 1280;
+        const maxH = 720;
+        const scale = Math.min(1, maxW / img.width, maxH / img.height);
+        const w = Math.max(1, Math.round(img.width * scale));
+        const h = Math.max(1, Math.round(img.height * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          reject(new Error('Navegador sem suporte para processar imagem.'));
+          return;
+        }
+        ctx.drawImage(img, 0, 0, w, h);
+        resolve(canvas.toDataURL('image/jpeg', 0.85));
+      };
+      img.src = String(reader.result || '');
+    };
+    reader.readAsDataURL(file);
+  });
+}

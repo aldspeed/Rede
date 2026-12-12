@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   Check,
   Copy,
+  Image as ImageIcon,
   Mic,
   MicOff,
   RefreshCw,
@@ -16,6 +17,7 @@ import type { RoomSummary } from '../types/meeting';
 import type { MediaDeviceLists } from '../hooks/useMediaDevices';
 import { useAudioLevel } from '../hooks/useAudioLevel';
 import { buildShareUrl, getInitials } from '../utils/roomCode';
+import { BackgroundPicker } from './BackgroundPicker';
 import { BrandLogo } from './BrandLogo';
 
 const MicLevelMeter = memo(function MicLevelMeter({
@@ -69,6 +71,12 @@ interface PreJoinLobbyProps {
   devices: MediaDeviceLists;
   selectedAudioInput: string;
   selectedVideoInput: string;
+  selectedBackgroundId: string;
+  customBackgroundUrl: string | null;
+  isInitializingBg: boolean;
+  bgError: string | null;
+  onSelectBackground: (id: string) => void;
+  onUploadCustomBackground: (dataUrl: string) => void;
   onToggleMute: () => void;
   onToggleCamera: () => void;
   onSwitchFacingMode: () => void;
@@ -96,6 +104,12 @@ export function PreJoinLobby({
   devices,
   selectedAudioInput,
   selectedVideoInput,
+  selectedBackgroundId,
+  customBackgroundUrl,
+  isInitializingBg,
+  bgError,
+  onSelectBackground,
+  onUploadCustomBackground,
   onToggleMute,
   onToggleCamera,
   onSwitchFacingMode,
@@ -109,6 +123,7 @@ export function PreJoinLobby({
   const [roomSummary, setRoomSummary] = useState<RoomSummary | null>(null);
   const [copied, setCopied] = useState(false);
   const [nameError, setNameError] = useState<string | null>(null);
+  const [showBgPicker, setShowBgPicker] = useState(false);
 
   useEffect(() => {
     const el = videoRef.current;
@@ -401,9 +416,38 @@ export function PreJoinLobby({
                   >
                     <SwitchCamera className="w-5 h-5" />
                   </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setShowBgPicker((prev) => !prev)}
+                    aria-label="Ambientes de fundo"
+                    aria-expanded={showBgPicker}
+                    title="Ambientes de fundo"
+                    className={`w-11 h-11 rounded-full flex items-center justify-center transition-colors cursor-pointer border ${
+                      showBgPicker || selectedBackgroundId !== 'none'
+                        ? 'bg-blue-600 hover:bg-blue-700 text-white border-blue-500'
+                        : 'bg-slate-800/90 hover:bg-slate-700 text-white border-white/15'
+                    }`}
+                  >
+                    <ImageIcon className="w-5 h-5" />
+                  </button>
                 </div>
               </div>
             </div>
+
+            {showBgPicker && (
+              <div className="bg-white border border-slate-200 rounded-xl p-4">
+                <BackgroundPicker
+                  selectedId={selectedBackgroundId}
+                  customImageUrl={customBackgroundUrl}
+                  onSelect={onSelectBackground}
+                  onUploadCustom={onUploadCustomBackground}
+                  isInitializing={isInitializingBg}
+                  error={bgError}
+                  theme="light"
+                />
+              </div>
+            )}
 
             {mediaError && (
               <div className="flex flex-col gap-2.5 px-4 py-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs">

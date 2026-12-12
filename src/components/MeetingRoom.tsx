@@ -4,6 +4,7 @@ import {
   Check,
   Copy,
   Hand,
+  Image as ImageIcon,
   Info,
   LayoutGrid,
   Maximize2,
@@ -26,6 +27,7 @@ import type { MediaDeviceLists } from '../hooks/useMediaDevices';
 import { useMeetingRoom } from '../hooks/useMeetingRoom';
 import type { Participant } from '../types/meeting';
 import { buildShareUrl, formatDuration } from '../utils/roomCode';
+import { BackgroundPicker } from './BackgroundPicker';
 import { BrandLogo } from './BrandLogo';
 import { MeetingSidebar, type SidebarTab } from './MeetingSidebar';
 import { ParticipantTile } from './ParticipantTile';
@@ -64,6 +66,12 @@ interface MeetingRoomProps {
   selectedAudioInput: string;
   selectedVideoInput: string;
   selectedAudioOutput: string;
+  selectedBackgroundId: string;
+  customBackgroundUrl: string | null;
+  isInitializingBg: boolean;
+  bgError: string | null;
+  onSelectBackground: (id: string) => void;
+  onUploadCustomBackground: (dataUrl: string) => void;
   onSelectAudioInput: (id: string) => void;
   onSelectVideoInput: (id: string) => void;
   onSelectAudioOutput: (id: string) => void;
@@ -94,6 +102,12 @@ export function MeetingRoom({
   selectedAudioInput,
   selectedVideoInput,
   selectedAudioOutput,
+  selectedBackgroundId,
+  customBackgroundUrl,
+  isInitializingBg,
+  bgError,
+  onSelectBackground,
+  onUploadCustomBackground,
   onSelectAudioInput,
   onSelectVideoInput,
   onSelectAudioOutput,
@@ -116,6 +130,7 @@ export function MeetingRoom({
   const [unreadChat, setUnreadChat] = useState(0);
   const [showReactionsMenu, setShowReactionsMenu] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [showBackgroundsModal, setShowBackgroundsModal] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
 
   const prevMessageCountRef = useRef(0);
@@ -706,6 +721,20 @@ export function MeetingRoom({
 
           <button
             type="button"
+            onClick={() => setShowBackgroundsModal(true)}
+            aria-label="Ambientes de fundo"
+            title="Ambientes de fundo"
+            className={`w-11 h-11 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
+              showBackgroundsModal || selectedBackgroundId !== 'none'
+                ? 'bg-blue-600 hover:bg-blue-700 text-white'
+                : 'bg-slate-800 hover:bg-slate-700 text-slate-100'
+            }`}
+          >
+            <ImageIcon className="w-5 h-5" />
+          </button>
+
+          <button
+            type="button"
             onClick={() => setShowSettingsModal(true)}
             aria-label="Configurações de áudio e vídeo"
             title="Configurações de áudio e vídeo"
@@ -901,6 +930,58 @@ export function MeetingRoom({
               <button
                 type="button"
                 onClick={() => setShowSettingsModal(false)}
+                className="px-4 py-2 text-sm font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg cursor-pointer"
+              >
+                Concluído
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Virtual Backgrounds Modal */}
+      {showBackgroundsModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="backgrounds-modal-title"
+          className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4"
+        >
+          <div className="w-full max-w-lg rounded-2xl bg-slate-900 border border-slate-800 p-5 sm:p-6 space-y-5 max-h-[90dvh] overflow-y-auto">
+            <div className="flex items-center justify-between">
+              <h2 id="backgrounds-modal-title" className="font-display text-lg font-bold text-white">
+                Escolher ambiente de fundo
+              </h2>
+              <button
+                type="button"
+                onClick={() => setShowBackgroundsModal(false)}
+                aria-label="Fechar ambientes de fundo"
+                className="w-8 h-8 rounded-lg flex items-center justify-center text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {isCameraOff && (
+              <p className="text-xs text-slate-400">
+                Ligue a sua câmera para visualizar o ambiente de fundo escolhido em tempo real.
+              </p>
+            )}
+
+            <BackgroundPicker
+              selectedId={selectedBackgroundId}
+              customImageUrl={customBackgroundUrl}
+              onSelect={onSelectBackground}
+              onUploadCustom={onUploadCustomBackground}
+              isInitializing={isInitializingBg}
+              error={bgError}
+              theme="dark"
+            />
+
+            <div className="pt-2 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setShowBackgroundsModal(false)}
                 className="px-4 py-2 text-sm font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg cursor-pointer"
               >
                 Concluído
