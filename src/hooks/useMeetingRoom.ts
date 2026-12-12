@@ -6,8 +6,15 @@ import type {
   ClientWsMessage,
   Participant,
   ReactionEvent,
+  RoomAccessMode,
+  RoomAccessState,
   ServerWsMessage,
 } from '../types/meeting';
+import {
+  computeRoomPasswordVerifier,
+  generateRandomHex,
+  timingSafeEqualHex,
+} from '../utils/roomAuth';
 
 const ICE_SERVERS: RTCConfiguration = {
   iceServers: [
@@ -44,6 +51,7 @@ type BrowserBusPacket =
       kind: 'hello';
       senderId: string;
       participant: Participant;
+      roomAccess?: RoomAccessState;
     }
   | {
       kind: 'lobby:peek';
@@ -55,11 +63,32 @@ type BrowserBusPacket =
       targetId?: string;
       participant: Participant;
       messages: ChatMessage[];
+      roomAccess?: RoomAccessState;
     }
   | {
       kind: 'heartbeat';
       senderId: string;
       participant: Participant;
+      roomAccess?: RoomAccessState;
+    }
+  | {
+      kind: 'room:access';
+      senderId: string;
+      roomAccess: RoomAccessState;
+    }
+  | {
+      kind: 'host:mute';
+      senderId: string;
+      targetId?: string;
+      byName: string;
+      reason: 'single' | 'all' | 'locked';
+    }
+  | {
+      kind: 'host:kick';
+      senderId: string;
+      targetId: string;
+      byName: string;
+      reason: string;
     }
   | {
       kind: 'participant:updated';
@@ -107,6 +136,13 @@ interface UseMeetingRoomOptions {
   isCameraOff: boolean;
   handRaised: boolean;
   enabled: boolean;
+  isCreator?: boolean;
+  hostToken?: string | null;
+  passwordProof?: string | null;
+  initialRoomAccess?: RoomAccessState | null;
+  onForceMute?: () => void;
+  onJoinDenied?: (reason: 'wrong_password' | 'kicked', message: string) => void;
+  onKicked?: (message: string) => void;
 }
 
 function serializeSdp(sdp: RTCSessionDescriptionInit | RTCSessionDescription): RTCSessionDescriptionInit {
@@ -127,6 +163,13 @@ export function useMeetingRoom({
   isCameraOff,
   handRaised,
   enabled,
+  isCreator = false,
+  hostToken = null,
+  passwordProof = null,
+  initialRoomAccess = null,
+  onForceMute,
+  onJoinDenied,
+  onKicked,
 }: UseMeetingRoomOptions) {
   const [connectionState, setConnectionState] = useState<'connecting' | 'connected' | 'reconnecting'>('connecting');
   const [participants, setParticipants] = useState<Participant[]>([]);
@@ -137,6 +180,17 @@ export function useMeetingRoom({
   const [captionsEnabled, setCaptionsEnabled] = useState(false);
   const [captionsSupported, setCaptionsSupported] = useState(true);
   const [serverError, setServerError] = useState<string | null>(null);
+  const [adminNotice, setAdminNotice] = useState<string | null>(null);
+  const [roomAccess, setRoomAccess] = useState<RoomAccessState>(() => {
+    if (initialRoomAccess) return initialRoomAccess;
+    return {
+      hostId: isCreator ? participantId : null,
+      accessMode: 'open',
+      allowParticipantUnmute: true,
+      version: isCreator ? 1 : 0,
+      updatedAt: Date.now(),
+    };
+  });
 
   const wsRef = useRef<WebSocket | null>(null);
   const peersRef = useRef<Map<string, PeerState>>(new Map());
@@ -150,6 +204,16 @@ export function useMeetingRoom({
   const isUnmountedRef = useRef(false);
   const seenEventIdsRef = useRef<Set<string>>(new Set());
 
+  const roomAccessRef = useRef<RoomAccessState>(roomAccess);
+  const hostTokenRef = useRef<string | null>(hostToken);
+  const passwordProofRef = useRef<string | null>(passwordProof);
+  const isCreatorRef = useRef<boolean>(isCreator);
+  const onForceMuteRef = useRef(onForceMute);
+  const onJoinDeniedRef = useRef(onJoinDenied);
+  const onKickedRef = useRef(onKicked);
+  const adminNoticeTimerRef = useRef<number | null>(null);
+  const sawOpenRoomInSessionRef = useRef<boolean>(false);
+
   // Multi-transport participant & connection state
   const serverParticipantsRef = useRef<Map<string, Participant>>(new Map());
   const mqttParticipantsRef = useRef<Map<string, { participant: Participant; lastSeenAt: number }>>(new Map());
@@ -158,11 +222,92 @@ export function useMeetingRoom({
   const httpConnectedRef = useRef(false);
   const mqttConnectedRef = useRef(false);
   const mqttPublishSignalRef = useRef<(msg: ClientWsMessage) => void>(() => {});
+  const mqttPublishDirectRef = useRef<(pkt: BrowserBusPacket) => void>(() => {});
 
   localStreamRef.current = localStream;
   screenStreamRef.current = screenStream;
   mediaFlagsRef.current = { isMuted, isCameraOff, handRaised };
   identityRef.current = { displayName, avatarColor };
+  hostTokenRef.current = hostToken;
+  passwordProofRef.current = passwordProof;
+  isCreatorRef.current = isCreator;
+  onForceMuteRef.current = onForceMute;
+  onJoinDeniedRef.current = onJoinDenied;
+  onKickedRef.current = onKicked;
+
+  const isAdmin = Boolean(roomAccess.hostId && roomAccess.hostId === participantId);
+
+  const showAdminNotice = useCallback((text: string) => {
+    setAdminNotice(text);
+    if (adminNoticeTimerRef.current) {
+      window.clearTimeout(adminNoticeTimerRef.current);
+    }
+    adminNoticeTimerRef.current = window.setTimeout(() => {
+      setAdminNotice(null);
+      adminNoticeTimerRef.current = null;
+    }, 5000);
+  }, []);
+
+  const clearAdminNotice = useCallback(() => {
+    setAdminNotice(null);
+    if (adminNoticeTimerRef.current) {
+      window.clearTimeout(adminNoticeTimerRef.current);
+      adminNoticeTimerRef.current = null;
+    }
+  }, []);
+
+  const applyRoomAccessUpdate = useCallback(
+    (incoming?: RoomAccessState | null, fromSenderId?: string) => {
+      if (!incoming) return;
+      const current = roomAccessRef.current;
+
+      // Reject unauthorized room access changes from non-host senders
+      if (fromSenderId && current.hostId && fromSenderId !== current.hostId) {
+        return;
+      }
+
+      const shouldAdopt =
+        incoming.version > current.version ||
+        (!current.hostId && Boolean(incoming.hostId)) ||
+        (incoming.version === current.version && incoming.updatedAt > current.updatedAt);
+
+      if (!shouldAdopt) return;
+
+      // Verify guest password on initial join if room turns out to be password-restricted over MQTT
+      const amHost = incoming.hostId === participantId || isCreatorRef.current;
+      if (
+        !amHost &&
+        incoming.accessMode === 'password' &&
+        incoming.passwordVerifier &&
+        !sawOpenRoomInSessionRef.current
+      ) {
+        const proofOk = Boolean(
+          passwordProofRef.current &&
+            timingSafeEqualHex(passwordProofRef.current, incoming.passwordVerifier),
+        );
+        if (!proofOk) {
+          onJoinDeniedRef.current?.(
+            'wrong_password',
+            'Esta sala é restrita. Informe a senha correta para participar.',
+          );
+          return;
+        }
+      }
+
+      if (incoming.accessMode === 'open') {
+        sawOpenRoomInSessionRef.current = true;
+      }
+
+      roomAccessRef.current = incoming;
+      setRoomAccess(incoming);
+
+      if (!amHost && incoming.allowParticipantUnmute === false && !mediaFlagsRef.current.isMuted) {
+        onForceMuteRef.current?.();
+        showAdminNotice('O administrador bloqueou o uso do microfone nesta sala.');
+      }
+    },
+    [participantId, showAdminNotice],
+  );
 
   const syncConnectionBadge = useCallback(() => {
     if (wsConnectedRef.current || httpConnectedRef.current || mqttConnectedRef.current) {
@@ -506,10 +651,20 @@ export function useMeetingRoom({
     void reconcileParticipantsRef.current();
   }, [enabled, handRaised, isCameraOff, isMuted, screenStream, sendSignal]);
 
+  // Enforce mic lock locally whenever roomAccess forbids participant unmute
+  useEffect(() => {
+    if (!enabled) return;
+    if (!isAdmin && !roomAccess.allowParticipantUnmute && !isMuted) {
+      onForceMuteRef.current?.();
+      showAdminNotice('O administrador bloqueou a reativação de microfone.');
+    }
+  }, [enabled, isAdmin, isMuted, roomAccess.allowParticipantUnmute, showAdminNotice]);
+
   // Handle incoming server or browser-MQTT events uniformly
   const handleServerEventRef = useRef<(msg: ServerWsMessage) => Promise<void>>(async () => {});
   handleServerEventRef.current = async (msg: ServerWsMessage) => {
     if (msg.type === 'room:state') {
+      applyRoomAccessUpdate(msg.roomAccess);
       const nextServerMap = new Map<string, Participant>();
       for (const p of msg.participants) {
         nextServerMap.set(p.id, p);
@@ -534,6 +689,33 @@ export function useMeetingRoom({
       }
 
       await reconcileParticipantsRef.current();
+      return;
+    }
+
+    if (msg.type === 'room:access-updated') {
+      applyRoomAccessUpdate(msg.roomAccess);
+      return;
+    }
+
+    if (msg.type === 'host:muted') {
+      onForceMuteRef.current?.();
+      if (msg.reason === 'all') {
+        showAdminNotice(`${msg.byName} silenciou todos os microfones.`);
+      } else if (msg.reason === 'locked') {
+        showAdminNotice('O administrador bloqueou o microfone para participantes.');
+      } else {
+        showAdminNotice(`${msg.byName} desligou seu microfone.`);
+      }
+      return;
+    }
+
+    if (msg.type === 'host:kicked') {
+      onKickedRef.current?.(msg.reason || 'Você foi removido desta sala pelo administrador.');
+      return;
+    }
+
+    if (msg.type === 'join:denied') {
+      onJoinDeniedRef.current?.(msg.reason, msg.message);
       return;
     }
 
@@ -677,6 +859,7 @@ export function useMeetingRoom({
         }
       }
     };
+    mqttPublishDirectRef.current = publishBrowserPacket;
 
     mqttPublishSignalRef.current = (msg: ClientWsMessage) => {
       if (msg.type === 'ping' || msg.type === 'join') return;
@@ -816,6 +999,7 @@ export function useMeetingRoom({
             kind: 'hello',
             senderId: participantId,
             participant: buildSelfParticipant(),
+            roomAccess: roomAccessRef.current,
           });
           const queued = pendingMqttPackets.splice(0, pendingMqttPackets.length);
           for (const pkt of queued) {
@@ -858,11 +1042,13 @@ export function useMeetingRoom({
             targetId: pkt.senderId,
             participant: buildSelfParticipant(),
             messages: [],
+            roomAccess: roomAccessRef.current,
           });
           return;
         }
 
         if (pkt.kind === 'hello') {
+          applyRoomAccessUpdate(pkt.roomAccess, pkt.senderId);
           mqttParticipantsRef.current.set(pkt.participant.id, {
             participant: pkt.participant,
             lastSeenAt: now,
@@ -873,6 +1059,7 @@ export function useMeetingRoom({
             targetId: pkt.participant.id,
             participant: buildSelfParticipant(),
             messages: messagesRef.current.slice(-50),
+            roomAccess: roomAccessRef.current,
           });
           void reconcileParticipantsRef.current();
           return;
@@ -880,6 +1067,7 @@ export function useMeetingRoom({
 
         if (pkt.kind === 'presence:reply') {
           if (pkt.targetId && pkt.targetId !== participantId) return;
+          applyRoomAccessUpdate(pkt.roomAccess, pkt.senderId);
           mqttParticipantsRef.current.set(pkt.participant.id, {
             participant: pkt.participant,
             lastSeenAt: now,
@@ -904,7 +1092,46 @@ export function useMeetingRoom({
           return;
         }
 
+        if (pkt.kind === 'room:access') {
+          applyRoomAccessUpdate(pkt.roomAccess, pkt.senderId);
+          return;
+        }
+
+        if (pkt.kind === 'host:mute') {
+          if (roomAccessRef.current.hostId && pkt.senderId !== roomAccessRef.current.hostId) {
+            return;
+          }
+          if (!pkt.targetId || pkt.targetId === participantId) {
+            onForceMuteRef.current?.();
+            if (pkt.reason === 'all') {
+              showAdminNotice(`${pkt.byName} silenciou todos os microfones.`);
+            } else if (pkt.reason === 'locked') {
+              showAdminNotice('O administrador bloqueou o microfone para participantes.');
+            } else {
+              showAdminNotice(`${pkt.byName} desligou seu microfone.`);
+            }
+          }
+          return;
+        }
+
+        if (pkt.kind === 'host:kick') {
+          if (roomAccessRef.current.hostId && pkt.senderId !== roomAccessRef.current.hostId) {
+            return;
+          }
+          if (pkt.targetId === participantId) {
+            onKickedRef.current?.(pkt.reason || 'Você foi removido desta sala pelo administrador.');
+          } else {
+            mqttParticipantsRef.current.delete(pkt.targetId);
+            serverParticipantsRef.current.delete(pkt.targetId);
+            void reconcileParticipantsRef.current();
+          }
+          return;
+        }
+
         if (pkt.kind === 'heartbeat' || pkt.kind === 'participant:updated') {
+          if (pkt.kind === 'heartbeat' && pkt.roomAccess) {
+            applyRoomAccessUpdate(pkt.roomAccess, pkt.senderId);
+          }
           mqttParticipantsRef.current.set(pkt.participant.id, {
             participant: pkt.participant,
             lastSeenAt: now,
@@ -981,6 +1208,7 @@ export function useMeetingRoom({
           kind: 'heartbeat',
           senderId: participantId,
           participant: buildSelfParticipant(),
+          roomAccess: roomAccessRef.current,
         });
       }
       const now = Date.now();
@@ -1018,10 +1246,34 @@ export function useMeetingRoom({
               handRaised: mediaFlagsRef.current.handRaised,
               avatarColor: identityRef.current.avatarColor,
             },
+            passwordProof: passwordProofRef.current || undefined,
+            hostToken: hostTokenRef.current || undefined,
+            isCreator: isCreatorRef.current,
+            initialAccessMode: roomAccessRef.current.accessMode,
+            initialPasswordSalt: roomAccessRef.current.passwordSalt,
+            initialPasswordVerifier: roomAccessRef.current.passwordVerifier,
             events: outgoing,
           }),
         });
         const contentType = res.headers.get('content-type') || '';
+        if (res.status === 403 && contentType.includes('application/json')) {
+          const denied = (await res.json()) as {
+            denied?: boolean;
+            reason?: 'wrong_password' | 'kicked';
+            message?: string;
+            roomAccess?: RoomAccessState;
+          };
+          if (denied.roomAccess) {
+            applyRoomAccessUpdate(denied.roomAccess);
+          }
+          if (denied.denied) {
+            onJoinDeniedRef.current?.(
+              denied.reason || 'wrong_password',
+              denied.message || 'Acesso negado à sala.',
+            );
+            return;
+          }
+        }
         if (!res.ok || !contentType.includes('application/json')) {
           httpFailureCount += 1;
           httpConnectedRef.current = false;
@@ -1035,6 +1287,7 @@ export function useMeetingRoom({
           roomCode: string;
           participants: Participant[];
           messages: ChatMessage[];
+          roomAccess: RoomAccessState;
           events: ServerWsMessage[];
         };
         httpFailureCount = 0;
@@ -1046,6 +1299,7 @@ export function useMeetingRoom({
           roomCode: data.roomCode,
           participants: data.participants,
           messages: data.messages,
+          roomAccess: data.roomAccess,
         });
 
         for (const evt of data.events) {
@@ -1091,6 +1345,12 @@ export function useMeetingRoom({
               handRaised: mediaFlagsRef.current.handRaised,
               avatarColor: identityRef.current.avatarColor,
             },
+            passwordProof: passwordProofRef.current || undefined,
+            hostToken: hostTokenRef.current || undefined,
+            isCreator: isCreatorRef.current,
+            initialAccessMode: roomAccessRef.current.accessMode,
+            initialPasswordSalt: roomAccessRef.current.passwordSalt,
+            initialPasswordVerifier: roomAccessRef.current.passwordVerifier,
           } satisfies ClientWsMessage),
         );
         const queued = pendingHttpEventsRef.current.splice(0, pendingHttpEventsRef.current.length);
@@ -1169,6 +1429,7 @@ export function useMeetingRoom({
         participantId,
       });
       mqttPublishSignalRef.current = () => {};
+      mqttPublishDirectRef.current = () => {};
       if (mqttFallbackTimer) {
         window.clearTimeout(mqttFallbackTimer);
       }
@@ -1203,7 +1464,7 @@ export function useMeetingRoom({
         closePeer(peerId);
       }
     };
-  }, [buildSelfParticipant, closePeer, enabled, getOrCreatePeer, participantId, roomCode, syncConnectionBadge]);
+  }, [applyRoomAccessUpdate, buildSelfParticipant, closePeer, enabled, getOrCreatePeer, participantId, roomCode, showAdminNotice, syncConnectionBadge]);
 
   // Live Captions via Browser SpeechRecognition (pt-BR)
   useEffect(() => {
@@ -1344,6 +1605,186 @@ export function useMeetingRoom({
     [participantId, sendSignal],
   );
 
+  const muteParticipant = useCallback(
+    (targetId: string) => {
+      if (roomAccessRef.current.hostId !== participantId || !targetId || targetId === participantId) {
+        return;
+      }
+      const adminName = identityRef.current.displayName || 'Administrador';
+      sendSignal({
+        type: 'host:mute-participant',
+        targetId,
+        hostToken: hostTokenRef.current || undefined,
+      });
+      mqttPublishDirectRef.current({
+        kind: 'host:mute',
+        senderId: participantId,
+        targetId,
+        byName: adminName,
+        reason: 'single',
+      });
+      // Optimistically reflect muted icon on local host UI
+      const remoteEntry = mqttParticipantsRef.current.get(targetId);
+      if (remoteEntry) {
+        mqttParticipantsRef.current.set(targetId, {
+          ...remoteEntry,
+          participant: { ...remoteEntry.participant, isMuted: true },
+        });
+      }
+      const serverEntry = serverParticipantsRef.current.get(targetId);
+      if (serverEntry) {
+        serverParticipantsRef.current.set(targetId, { ...serverEntry, isMuted: true });
+      }
+      void reconcileParticipantsRef.current();
+    },
+    [participantId, sendSignal],
+  );
+
+  const muteAllParticipants = useCallback(() => {
+    if (roomAccessRef.current.hostId !== participantId) return;
+    const adminName = identityRef.current.displayName || 'Administrador';
+    sendSignal({
+      type: 'host:mute-all',
+      hostToken: hostTokenRef.current || undefined,
+    });
+    mqttPublishDirectRef.current({
+      kind: 'host:mute',
+      senderId: participantId,
+      byName: adminName,
+      reason: 'all',
+    });
+    for (const [id, entry] of mqttParticipantsRef.current.entries()) {
+      if (id !== participantId) {
+        mqttParticipantsRef.current.set(id, {
+          ...entry,
+          participant: { ...entry.participant, isMuted: true },
+        });
+      }
+    }
+    for (const [id, p] of serverParticipantsRef.current.entries()) {
+      if (id !== participantId) {
+        serverParticipantsRef.current.set(id, { ...p, isMuted: true });
+      }
+    }
+    void reconcileParticipantsRef.current();
+  }, [participantId, sendSignal]);
+
+  const setAllowParticipantUnmute = useCallback(
+    (allow: boolean) => {
+      if (roomAccessRef.current.hostId !== participantId) return;
+      const adminName = identityRef.current.displayName || 'Administrador';
+      const nextAccess: RoomAccessState = {
+        ...roomAccessRef.current,
+        allowParticipantUnmute: allow,
+        version: roomAccessRef.current.version + 1,
+        updatedAt: Date.now(),
+      };
+      roomAccessRef.current = nextAccess;
+      setRoomAccess(nextAccess);
+
+      sendSignal({
+        type: 'host:set-allow-unmute',
+        allowParticipantUnmute: allow,
+        hostToken: hostTokenRef.current || undefined,
+      });
+      mqttPublishDirectRef.current({
+        kind: 'room:access',
+        senderId: participantId,
+        roomAccess: nextAccess,
+      });
+      if (!allow) {
+        mqttPublishDirectRef.current({
+          kind: 'host:mute',
+          senderId: participantId,
+          byName: adminName,
+          reason: 'locked',
+        });
+      }
+    },
+    [participantId, sendSignal],
+  );
+
+  const updateRoomAccess = useCallback(
+    async (accessMode: RoomAccessMode, password?: string) => {
+      if (roomAccessRef.current.hostId !== participantId) return;
+
+      let passwordSalt: string | undefined;
+      let passwordVerifier: string | undefined;
+
+      if (accessMode === 'password') {
+        const cleanPass = (password || '').trim();
+        if (!cleanPass) {
+          throw new Error('Digite uma senha para restringir a sala.');
+        }
+        passwordSalt = generateRandomHex(16);
+        passwordVerifier = await computeRoomPasswordVerifier(roomCode, passwordSalt, cleanPass);
+      }
+
+      const nextAccess: RoomAccessState = {
+        ...roomAccessRef.current,
+        hostId: participantId,
+        accessMode,
+        passwordSalt,
+        passwordVerifier,
+        version: roomAccessRef.current.version + 1,
+        updatedAt: Date.now(),
+      };
+      roomAccessRef.current = nextAccess;
+      setRoomAccess(nextAccess);
+
+      sendSignal({
+        type: 'host:update-access',
+        accessMode,
+        passwordSalt,
+        passwordVerifier,
+        hostToken: hostTokenRef.current || undefined,
+      });
+      mqttPublishDirectRef.current({
+        kind: 'room:access',
+        senderId: participantId,
+        roomAccess: nextAccess,
+      });
+
+      void fetch(`/api/rooms/${encodeURIComponent(roomCode)}/access`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          participantId,
+          hostToken: hostTokenRef.current || undefined,
+          accessMode,
+          passwordSalt,
+          passwordVerifier,
+        }),
+      }).catch(() => {});
+    },
+    [participantId, roomCode, sendSignal],
+  );
+
+  const kickParticipant = useCallback(
+    (targetId: string) => {
+      if (roomAccessRef.current.hostId !== participantId || !targetId || targetId === participantId) {
+        return;
+      }
+      const adminName = identityRef.current.displayName || 'Administrador';
+      sendSignal({
+        type: 'host:kick-participant',
+        targetId,
+        hostToken: hostTokenRef.current || undefined,
+      });
+      mqttPublishDirectRef.current({
+        kind: 'host:kick',
+        senderId: participantId,
+        targetId,
+        byName: adminName,
+        reason: 'Você foi removido desta sala pelo administrador.',
+      });
+      mqttParticipantsRef.current.delete(targetId);
+      serverParticipantsRef.current.delete(targetId);
+      void reconcileParticipantsRef.current();
+    },
+    [participantId, sendSignal],
+  );
+
   return {
     connectionState,
     participants,
@@ -1355,7 +1796,16 @@ export function useMeetingRoom({
     setCaptionsEnabled,
     captionsSupported,
     serverError,
+    roomAccess,
+    isAdmin,
+    adminNotice,
+    clearAdminNotice,
     sendChatMessage,
     sendReaction,
+    muteParticipant,
+    muteAllParticipants,
+    setAllowParticipantUnmute,
+    updateRoomAccess,
+    kickParticipant,
   };
 }

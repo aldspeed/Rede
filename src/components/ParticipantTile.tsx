@@ -1,5 +1,5 @@
 import { memo, useEffect, useRef, useState } from 'react';
-import { Hand, MicOff, Monitor, Pin, PinOff, Volume2 } from 'lucide-react';
+import { Hand, MicOff, Monitor, Pin, PinOff, ShieldCheck, Volume2 } from 'lucide-react';
 import type { Participant } from '../types/meeting';
 import { useAudioLevel } from '../hooks/useAudioLevel';
 import { getInitials } from '../utils/roomCode';
@@ -10,6 +10,9 @@ interface ParticipantTileProps {
   isLocal: boolean;
   isMirrored: boolean;
   isPinned: boolean;
+  isHost?: boolean;
+  canAdminMute?: boolean;
+  onAdminMute?: (id: string) => void;
   onTogglePin: (id: string) => void;
   audioOutputDeviceId?: string;
   compact?: boolean;
@@ -44,6 +47,9 @@ export const ParticipantTile = memo(function ParticipantTile({
   isLocal,
   isMirrored,
   isPinned,
+  isHost = false,
+  canAdminMute = false,
+  onAdminMute,
   onTogglePin,
   audioOutputDeviceId,
   compact = false,
@@ -180,20 +186,34 @@ export const ParticipantTile = memo(function ParticipantTile({
         </div>
       )}
 
-      {/* Top Right Pin Action */}
-      <button
-        type="button"
-        onClick={() => onTogglePin(participant.id)}
-        aria-label={isPinned ? 'Desafixar participante' : 'Fixar participante'}
-        title={isPinned ? 'Desafixar da tela principal' : 'Fixar na tela principal'}
-        className={`absolute top-3 right-3 w-8 h-8 rounded-lg flex items-center justify-center transition-opacity cursor-pointer ${
-          isPinned
-            ? 'bg-blue-600 text-white opacity-100'
-            : 'bg-black/60 text-white opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-black/80'
-        }`}
-      >
-        {isPinned ? <PinOff className="w-4 h-4" /> : <Pin className="w-4 h-4" />}
-      </button>
+      {/* Top Right Actions: Admin Mute & Pin */}
+      <div className="absolute top-3 right-3 flex items-center gap-1.5">
+        {canAdminMute && onAdminMute && (
+          <button
+            type="button"
+            onClick={() => onAdminMute(participant.id)}
+            aria-label={`Desligar microfone de ${participant.name}`}
+            title={`Desligar microfone de ${participant.name}`}
+            className="w-8 h-8 rounded-lg flex items-center justify-center bg-black/65 hover:bg-red-600 text-white opacity-95 sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 transition-all cursor-pointer"
+          >
+            <MicOff className="w-4 h-4" />
+          </button>
+        )}
+
+        <button
+          type="button"
+          onClick={() => onTogglePin(participant.id)}
+          aria-label={isPinned ? 'Desafixar participante' : 'Fixar participante'}
+          title={isPinned ? 'Desafixar da tela principal' : 'Fixar na tela principal'}
+          className={`w-8 h-8 rounded-lg flex items-center justify-center transition-opacity cursor-pointer ${
+            isPinned
+              ? 'bg-blue-600 text-white opacity-100'
+              : 'bg-black/60 text-white opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-black/80'
+          }`}
+        >
+          {isPinned ? <PinOff className="w-4 h-4" /> : <Pin className="w-4 h-4" />}
+        </button>
+      </div>
 
       {/* Bottom Contrast Scrim + Identity & Mic State */}
       <div className="absolute inset-x-0 bottom-0 px-3.5 py-2.5 bg-gradient-to-t from-black/85 via-black/45 to-transparent flex items-center justify-between gap-2">
@@ -201,9 +221,16 @@ export const ParticipantTile = memo(function ParticipantTile({
           {participant.isScreenSharing && (
             <Monitor className="w-3.5 h-3.5 text-blue-400 shrink-0" aria-hidden="true" />
           )}
+          {isHost && (
+            <ShieldCheck
+              className="w-3.5 h-3.5 text-blue-400 shrink-0"
+              aria-label="Administrador da sala"
+            />
+          )}
           <span className="text-xs sm:text-sm font-medium text-white truncate">
             {participant.name}
             {isLocal ? ' (Você)' : ''}
+            {isHost ? ' · Adm' : ''}
             {participant.isScreenSharing ? ' · Apresentando' : ''}
           </span>
         </div>

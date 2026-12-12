@@ -11,6 +11,8 @@ import type {
   ClientWsMessage,
   Participant,
   ReactionEvent,
+  RoomAccessMode,
+  RoomAccessState,
   ServerWsMessage,
 } from './src/types/meeting.ts';
 
@@ -21,6 +23,7 @@ const PORT = Number(process.env.PORT || 3000);
 const MAX_CHAT_HISTORY = 200;
 const HTTP_CLIENT_TTL_MS = 15000;
 const REMOTE_PARTICIPANT_TTL_MS = 18000;
+const EMPTY_PROTECTED_ROOM_TTL_MS = 30 * 60 * 1000;
 const ROOM_CODE_REGEX = /^[a-z0-9-]{3,36}$/;
 
 const INSTANCE_ID =
@@ -56,6 +59,15 @@ interface ServerRoom {
   remoteParticipants: Map<string, RemoteParticipantEntry>;
   messages: ChatMessage[];
   createdAt: number;
+  hostId: string | null;
+  hostTokenHash: string | null;
+  accessMode: RoomAccessMode;
+  allowParticipantUnmute: boolean;
+  passwordSalt?: string;
+  passwordVerifier?: string;
+  accessVersion: number;
+  accessUpdatedAt: number;
+  kickedIds: Set<string>;
 }
 
 type BusPacket =
@@ -70,6 +82,29 @@ type BusPacket =
       roomCode: string;
       participants: Participant[];
       messages: ChatMessage[];
+      roomAccess?: RoomAccessState;
+    }
+  | {
+      type: 'room:access-updated';
+      origin: string;
+      roomCode: string;
+      roomAccess: RoomAccessState;
+    }
+  | {
+      type: 'host:mute';
+      origin: string;
+      roomCode: string;
+      targetId?: string;
+      byName: string;
+      reason: 'single' | 'all' | 'locked';
+    }
+  | {
+      type: 'host:kick';
+      origin: string;
+      roomCode: string;
+      targetId: string;
+      byName: string;
+      reason: string;
     }
   | {
       type: 'participant:joined';
@@ -195,15 +230,151 @@ function getAllRoomParticipants(room: ServerRoom): Participant[] {
   );
 }
 
+function sha256HexServer(value: string): string {
+  return crypto.createHash('sha256').update(value).digest('hex');
+}
+
+function timingSafeEqualStr(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function isValidHex64(val: unknown): val is string {
+  return typeof val === 'string' && /^[a-f0-9]{64}$/i.test(val);
+}
+
+function isValidSalt(val: unknown): val is string {
+  return typeof val === 'string' && /^[a-f0-9]{16,64}$/i.test(val);
+}
+
+function serializeRoomAccess(room: ServerRoom): RoomAccessState {
+  return {
+    hostId: room.hostId,
+    accessMode: room.accessMode,
+    allowParticipantUnmute: room.allowParticipantUnmute,
+    passwordSalt: room.accessMode === 'password' ? room.passwordSalt : undefined,
+    passwordVerifier: room.accessMode === 'password' ? room.passwordVerifier : undefined,
+    version: room.accessVersion,
+    updatedAt: room.accessUpdatedAt,
+  };
+}
+
+function isAuthorizedHost(room: ServerRoom, participantId: string, hostToken?: string): boolean {
+  if (!room.hostId || !participantId || room.hostId !== participantId) {
+    return false;
+  }
+  if (room.hostTokenHash) {
+    if (!hostToken || typeof hostToken !== 'string') return false;
+    return timingSafeEqualStr(sha256HexServer(hostToken), room.hostTokenHash);
+  }
+  return true;
+}
+
+function canParticipantEnterRoom(
+  room: ServerRoom,
+  participantId: string,
+  opts?: { passwordProof?: string; hostToken?: string },
+): { allowed: boolean; reason?: 'wrong_password' | 'kicked'; message?: string } {
+  if (participantId && room.kickedIds.has(participantId)) {
+    return {
+      allowed: false,
+      reason: 'kicked',
+      message: 'Você foi removido desta sala pelo administrador.',
+    };
+  }
+  if (room.accessMode === 'open') {
+    return { allowed: true };
+  }
+  if (participantId && isAuthorizedHost(room, participantId, opts?.hostToken)) {
+    return { allowed: true };
+  }
+  if (
+    room.passwordVerifier &&
+    opts?.passwordProof &&
+    timingSafeEqualStr(opts.passwordProof, room.passwordVerifier)
+  ) {
+    return { allowed: true };
+  }
+  return {
+    allowed: false,
+    reason: 'wrong_password',
+    message: 'Esta sala é restrita. Informe a senha correta para entrar.',
+  };
+}
+
+function applyIncomingRoomAccess(room: ServerRoom, incoming?: RoomAccessState): boolean {
+  if (!incoming) return false;
+  const shouldAdopt =
+    incoming.version > room.accessVersion ||
+    (!room.hostId && Boolean(incoming.hostId)) ||
+    (incoming.version === room.accessVersion && incoming.updatedAt > room.accessUpdatedAt);
+  if (!shouldAdopt) return false;
+
+  room.hostId = incoming.hostId;
+  room.accessMode = incoming.accessMode === 'password' ? 'password' : 'open';
+  room.allowParticipantUnmute = incoming.allowParticipantUnmute !== false;
+  if (room.accessMode === 'password' && incoming.passwordSalt && incoming.passwordVerifier) {
+    room.passwordSalt = incoming.passwordSalt;
+    room.passwordVerifier = incoming.passwordVerifier;
+  } else {
+    room.accessMode = 'open';
+    room.passwordSalt = undefined;
+    room.passwordVerifier = undefined;
+  }
+  room.accessVersion = Math.max(room.accessVersion, incoming.version || 0);
+  room.accessUpdatedAt = Math.max(room.accessUpdatedAt, incoming.updatedAt || Date.now());
+  return true;
+}
+
+function forceMuteLocalParticipants(
+  room: ServerRoom,
+  opts: { targetId?: string; byName: string; reason: 'single' | 'all' | 'locked' },
+) {
+  for (const [id, client] of room.clients.entries()) {
+    if (opts.targetId && id !== opts.targetId) continue;
+    if (!opts.targetId && id === room.hostId) continue;
+    if (!client.participant.isMuted) {
+      client.participant.isMuted = true;
+      const updated = { ...client.participant };
+      broadcastToLocalClients(room, {
+        type: 'participant:updated',
+        participant: updated,
+      });
+      publishRoomBus(room.roomCode, {
+        type: 'participant:updated',
+        origin: INSTANCE_ID,
+        roomCode: room.roomCode,
+        participant: updated,
+      });
+    }
+    sendToClient(client, {
+      type: 'host:muted',
+      byName: opts.byName,
+      reason: opts.reason,
+    });
+  }
+}
+
 function getOrCreateRoom(roomCode: string): ServerRoom {
   let room = rooms.get(roomCode);
   if (!room) {
+    const now = Date.now();
     room = {
       roomCode,
       clients: new Map(),
       remoteParticipants: new Map(),
       messages: [],
-      createdAt: Date.now(),
+      createdAt: now,
+      hostId: null,
+      hostTokenHash: null,
+      accessMode: 'open',
+      allowParticipantUnmute: true,
+      accessVersion: 0,
+      accessUpdatedAt: now,
+      kickedIds: new Set(),
     };
     rooms.set(roomCode, room);
   }
@@ -218,19 +389,24 @@ function publishRoomBus(roomCode: string, packet: BusPacket) {
 
 function broadcastPresenceSync(room: ServerRoom) {
   const localParticipants = getLocalParticipants(room);
-  if (localParticipants.length === 0) return;
+  if (localParticipants.length === 0 && !room.hostId && room.accessMode === 'open') return;
   publishRoomBus(room.roomCode, {
     type: 'presence:sync',
     origin: INSTANCE_ID,
     roomCode: room.roomCode,
     participants: localParticipants,
     messages: room.messages.slice(-60),
+    roomAccess: serializeRoomAccess(room),
   });
 }
 
 function cleanupRoomIfEmpty(room: ServerRoom) {
   if (room.clients.size === 0 && room.remoteParticipants.size === 0) {
-    rooms.delete(room.roomCode);
+    const hasProtection = Boolean(room.hostId || room.accessMode === 'password');
+    const age = Date.now() - Math.max(room.createdAt, room.accessUpdatedAt);
+    if (!hasProtection || age > EMPTY_PROTECTED_ROOM_TTL_MS) {
+      rooms.delete(room.roomCode);
+    }
   }
 }
 
@@ -283,18 +459,28 @@ function handleBusPacket(packet: BusPacket) {
 
   if (packet.type === 'presence:request') {
     const room = rooms.get(code);
-    if (room && room.clients.size > 0) {
+    if (room && (room.clients.size > 0 || room.hostId || room.accessMode === 'password')) {
       broadcastPresenceSync(room);
     }
     return;
   }
 
   if (packet.type === 'presence:sync') {
-    const hasIncoming = Array.isArray(packet.participants) && packet.participants.length > 0;
+    const hasIncoming =
+      (Array.isArray(packet.participants) && packet.participants.length > 0) ||
+      Boolean(packet.roomAccess?.hostId) ||
+      packet.roomAccess?.accessMode === 'password';
     let room = rooms.get(code);
     if (!room && !hasIncoming) return;
     if (!room) {
       room = getOrCreateRoom(code);
+    }
+
+    if (applyIncomingRoomAccess(room, packet.roomAccess)) {
+      broadcastToLocalClients(room, {
+        type: 'room:access-updated',
+        roomAccess: serializeRoomAccess(room),
+      });
     }
 
     const now = Date.now();
@@ -357,6 +543,62 @@ function handleBusPacket(packet: BusPacket) {
     }
 
     cleanupRoomIfEmpty(room);
+    return;
+  }
+
+  if (packet.type === 'room:access-updated') {
+    const targetRoom = rooms.get(code) || getOrCreateRoom(code);
+    if (applyIncomingRoomAccess(targetRoom, packet.roomAccess)) {
+      broadcastToLocalClients(targetRoom, {
+        type: 'room:access-updated',
+        roomAccess: serializeRoomAccess(targetRoom),
+      });
+    }
+    return;
+  }
+
+  if (packet.type === 'host:mute') {
+    const targetRoom = rooms.get(code);
+    if (!targetRoom) return;
+    forceMuteLocalParticipants(targetRoom, {
+      targetId: packet.targetId,
+      byName: packet.byName,
+      reason: packet.reason,
+    });
+    return;
+  }
+
+  if (packet.type === 'host:kick') {
+    const targetRoom = rooms.get(code);
+    if (!targetRoom) return;
+    targetRoom.kickedIds.add(packet.targetId);
+    const localTarget = targetRoom.clients.get(packet.targetId);
+    if (localTarget) {
+      sendToClient(localTarget, {
+        type: 'host:kicked',
+        byName: packet.byName,
+        reason: packet.reason,
+      });
+      targetRoom.clients.delete(packet.targetId);
+      broadcastToLocalClients(targetRoom, {
+        type: 'participant:left',
+        participantId: packet.targetId,
+      });
+      if (localTarget.ws && localTarget.ws.readyState === WebSocket.OPEN) {
+        setTimeout(() => {
+          try {
+            localTarget.ws?.close(1000, 'Kicked by host');
+          } catch {
+            // ignore
+          }
+        }, 120);
+      }
+    } else if (targetRoom.remoteParticipants.delete(packet.targetId)) {
+      broadcastToLocalClients(targetRoom, {
+        type: 'participant:left',
+        participantId: packet.targetId,
+      });
+    }
     return;
   }
 
@@ -520,9 +762,23 @@ function handleClientAction(room: ServerRoom, sender: ConnectedClient, msg: Clie
   if (msg.type === 'media:update') {
     const p = sender.participant;
     let changed = false;
-    if (typeof msg.isMuted === 'boolean' && p.isMuted !== msg.isMuted) {
-      p.isMuted = msg.isMuted;
-      changed = true;
+    const isHost = room.hostId === p.id;
+
+    if (typeof msg.isMuted === 'boolean') {
+      if (!room.allowParticipantUnmute && !isHost && msg.isMuted === false) {
+        if (!p.isMuted) {
+          p.isMuted = true;
+          changed = true;
+        }
+        sendToClient(sender, {
+          type: 'host:muted',
+          byName: 'Administrador',
+          reason: 'locked',
+        });
+      } else if (p.isMuted !== msg.isMuted) {
+        p.isMuted = msg.isMuted;
+        changed = true;
+      }
     }
     if (typeof msg.isCameraOff === 'boolean' && p.isCameraOff !== msg.isCameraOff) {
       p.isCameraOff = msg.isCameraOff;
@@ -549,6 +805,202 @@ function handleClientAction(room: ServerRoom, sender: ConnectedClient, msg: Clie
         participant: updated,
       });
     }
+    return;
+  }
+
+  if (msg.type === 'host:mute-participant') {
+    if (!isAuthorizedHost(room, sender.participant.id, msg.hostToken)) {
+      sendToClient(sender, {
+        type: 'error',
+        message: 'Apenas o administrador da sala pode silenciar participantes.',
+      });
+      return;
+    }
+    const targetId = sanitizeText(msg.targetId, 64);
+    if (!targetId || targetId === sender.participant.id) return;
+    forceMuteLocalParticipants(room, {
+      targetId,
+      byName: sender.participant.name,
+      reason: 'single',
+    });
+    const remoteEntry = room.remoteParticipants.get(targetId);
+    if (remoteEntry && !remoteEntry.participant.isMuted) {
+      remoteEntry.participant.isMuted = true;
+      broadcastToLocalClients(room, {
+        type: 'participant:updated',
+        participant: { ...remoteEntry.participant },
+      });
+    }
+    publishRoomBus(room.roomCode, {
+      type: 'host:mute',
+      origin: INSTANCE_ID,
+      roomCode: room.roomCode,
+      targetId,
+      byName: sender.participant.name,
+      reason: 'single',
+    });
+    return;
+  }
+
+  if (msg.type === 'host:mute-all') {
+    if (!isAuthorizedHost(room, sender.participant.id, msg.hostToken)) {
+      sendToClient(sender, {
+        type: 'error',
+        message: 'Apenas o administrador da sala pode silenciar todos.',
+      });
+      return;
+    }
+    forceMuteLocalParticipants(room, {
+      byName: sender.participant.name,
+      reason: 'all',
+    });
+    for (const [remoteId, entry] of room.remoteParticipants.entries()) {
+      if (remoteId === room.hostId) continue;
+      if (!entry.participant.isMuted) {
+        entry.participant.isMuted = true;
+        broadcastToLocalClients(room, {
+          type: 'participant:updated',
+          participant: { ...entry.participant },
+        });
+      }
+    }
+    publishRoomBus(room.roomCode, {
+      type: 'host:mute',
+      origin: INSTANCE_ID,
+      roomCode: room.roomCode,
+      byName: sender.participant.name,
+      reason: 'all',
+    });
+    return;
+  }
+
+  if (msg.type === 'host:set-allow-unmute') {
+    if (!isAuthorizedHost(room, sender.participant.id, msg.hostToken)) {
+      sendToClient(sender, {
+        type: 'error',
+        message: 'Apenas o administrador pode alterar a permissão de microfone.',
+      });
+      return;
+    }
+    const nextAllow = Boolean(msg.allowParticipantUnmute);
+    room.allowParticipantUnmute = nextAllow;
+    room.accessVersion += 1;
+    room.accessUpdatedAt = Date.now();
+    const roomAccess = serializeRoomAccess(room);
+    broadcastToLocalClients(room, {
+      type: 'room:access-updated',
+      roomAccess,
+    });
+    publishRoomBus(room.roomCode, {
+      type: 'room:access-updated',
+      origin: INSTANCE_ID,
+      roomCode: room.roomCode,
+      roomAccess,
+    });
+    if (!nextAllow) {
+      forceMuteLocalParticipants(room, {
+        byName: sender.participant.name,
+        reason: 'locked',
+      });
+      publishRoomBus(room.roomCode, {
+        type: 'host:mute',
+        origin: INSTANCE_ID,
+        roomCode: room.roomCode,
+        byName: sender.participant.name,
+        reason: 'locked',
+      });
+    }
+    return;
+  }
+
+  if (msg.type === 'host:update-access') {
+    if (!isAuthorizedHost(room, sender.participant.id, msg.hostToken)) {
+      sendToClient(sender, {
+        type: 'error',
+        message: 'Apenas o administrador pode alterar o acesso da sala.',
+      });
+      return;
+    }
+    const nextMode: RoomAccessMode = msg.accessMode === 'password' ? 'password' : 'open';
+    if (nextMode === 'password') {
+      if (!isValidSalt(msg.passwordSalt) || !isValidHex64(msg.passwordVerifier)) {
+        sendToClient(sender, {
+          type: 'error',
+          message: 'Informe uma senha válida para restringir a sala.',
+        });
+        return;
+      }
+      room.accessMode = 'password';
+      room.passwordSalt = msg.passwordSalt;
+      room.passwordVerifier = msg.passwordVerifier;
+    } else {
+      room.accessMode = 'open';
+      room.passwordSalt = undefined;
+      room.passwordVerifier = undefined;
+    }
+    room.accessVersion += 1;
+    room.accessUpdatedAt = Date.now();
+    const roomAccess = serializeRoomAccess(room);
+    broadcastToLocalClients(room, {
+      type: 'room:access-updated',
+      roomAccess,
+    });
+    publishRoomBus(room.roomCode, {
+      type: 'room:access-updated',
+      origin: INSTANCE_ID,
+      roomCode: room.roomCode,
+      roomAccess,
+    });
+    return;
+  }
+
+  if (msg.type === 'host:kick-participant') {
+    if (!isAuthorizedHost(room, sender.participant.id, msg.hostToken)) {
+      sendToClient(sender, {
+        type: 'error',
+        message: 'Apenas o administrador pode remover participantes.',
+      });
+      return;
+    }
+    const targetId = sanitizeText(msg.targetId, 64);
+    if (!targetId || targetId === sender.participant.id) return;
+    room.kickedIds.add(targetId);
+    const localTarget = room.clients.get(targetId);
+    if (localTarget) {
+      sendToClient(localTarget, {
+        type: 'host:kicked',
+        byName: sender.participant.name,
+        reason: 'Você foi removido desta sala pelo administrador.',
+      });
+      room.clients.delete(targetId);
+      broadcastToLocalClients(room, {
+        type: 'participant:left',
+        participantId: targetId,
+      });
+      if (localTarget.ws && localTarget.ws.readyState === WebSocket.OPEN) {
+        setTimeout(() => {
+          try {
+            localTarget.ws?.close(1000, 'Kicked by host');
+          } catch {
+            // ignore
+          }
+        }, 120);
+      }
+    }
+    if (room.remoteParticipants.delete(targetId)) {
+      broadcastToLocalClients(room, {
+        type: 'participant:left',
+        participantId: targetId,
+      });
+    }
+    publishRoomBus(room.roomCode, {
+      type: 'host:kick',
+      origin: INSTANCE_ID,
+      roomCode: room.roomCode,
+      targetId,
+      byName: sender.participant.name,
+      reason: 'Você foi removido desta sala pelo administrador.',
+    });
     return;
   }
 
@@ -707,13 +1159,41 @@ async function startServer() {
     });
   });
 
-  app.post('/api/rooms', (_req, res) => {
+  app.post('/api/rooms', (req, res) => {
+    const body = (req.body || {}) as {
+      creatorId?: string;
+      hostTokenHash?: string;
+      accessMode?: RoomAccessMode;
+      passwordSalt?: string;
+      passwordVerifier?: string;
+    };
     let code = generateRoomCode();
     while (rooms.has(code)) {
       code = generateRoomCode();
     }
-    getOrCreateRoom(code);
-    res.status(201).json({ roomCode: code });
+    const room = getOrCreateRoom(code);
+    const creatorId = sanitizeText(body.creatorId, 64);
+    if (creatorId) {
+      room.hostId = creatorId;
+    }
+    if (isValidHex64(body.hostTokenHash)) {
+      room.hostTokenHash = body.hostTokenHash;
+    }
+    if (
+      body.accessMode === 'password' &&
+      isValidSalt(body.passwordSalt) &&
+      isValidHex64(body.passwordVerifier)
+    ) {
+      room.accessMode = 'password';
+      room.passwordSalt = body.passwordSalt;
+      room.passwordVerifier = body.passwordVerifier;
+      room.accessVersion += 1;
+      room.accessUpdatedAt = Date.now();
+    }
+    res.status(201).json({
+      roomCode: code,
+      roomAccess: serializeRoomAccess(room),
+    });
   });
 
   app.get('/api/rooms/:code', (req, res) => {
@@ -734,6 +1214,10 @@ async function startServer() {
         exists: false,
         participantCount: 0,
         participants: [],
+        hostId: null,
+        accessMode: 'open',
+        allowParticipantUnmute: true,
+        version: 0,
       });
       return;
     }
@@ -752,9 +1236,129 @@ async function startServer() {
     }));
     res.json({
       roomCode: code,
-      exists: participants.length > 0,
+      exists: participants.length > 0 || Boolean(room.hostId) || room.accessMode === 'password',
       participantCount: participants.length,
       participants,
+      hostId: room.hostId,
+      accessMode: room.accessMode,
+      allowParticipantUnmute: room.allowParticipantUnmute,
+      passwordSalt: room.accessMode === 'password' ? room.passwordSalt : undefined,
+      passwordVerifier: room.accessMode === 'password' ? room.passwordVerifier : undefined,
+      version: room.accessVersion,
+    });
+  });
+
+  app.post('/api/rooms/:code/access', (req, res) => {
+    const code = normalizeRoomCode(req.params.code || '');
+    if (!ROOM_CODE_REGEX.test(code)) {
+      res.status(400).json({ error: 'Código de sala inválido.' });
+      return;
+    }
+    const body = (req.body || {}) as {
+      participantId?: string;
+      hostToken?: string;
+      hostTokenHash?: string;
+      accessMode?: RoomAccessMode;
+      allowParticipantUnmute?: boolean;
+      passwordSalt?: string;
+      passwordVerifier?: string;
+    };
+
+    const participantId = sanitizeText(body.participantId, 64);
+    if (!participantId) {
+      res.status(400).json({ error: 'Identificador inválido.' });
+      return;
+    }
+
+    const room = getOrCreateRoom(code);
+    if (!room.hostId) {
+      const otherParticipants = getAllRoomParticipants(room).filter((p) => p.id !== participantId);
+      if (otherParticipants.length > 0) {
+        res.status(403).json({ error: 'Apenas o administrador da sala pode alterar essas configurações.' });
+        return;
+      }
+      room.hostId = participantId;
+      if (isValidHex64(body.hostTokenHash)) {
+        room.hostTokenHash = body.hostTokenHash;
+      } else if (body.hostToken) {
+        room.hostTokenHash = sha256HexServer(body.hostToken);
+      }
+    } else if (!isAuthorizedHost(room, participantId, body.hostToken)) {
+      res.status(403).json({ error: 'Apenas o administrador da sala pode alterar essas configurações.' });
+      return;
+    }
+
+    if (typeof body.allowParticipantUnmute === 'boolean') {
+      room.allowParticipantUnmute = body.allowParticipantUnmute;
+    }
+
+    if (body.accessMode === 'password') {
+      if (!isValidSalt(body.passwordSalt) || !isValidHex64(body.passwordVerifier)) {
+        res.status(400).json({ error: 'Informe uma senha válida.' });
+        return;
+      }
+      room.accessMode = 'password';
+      room.passwordSalt = body.passwordSalt;
+      room.passwordVerifier = body.passwordVerifier;
+    } else if (body.accessMode === 'open') {
+      room.accessMode = 'open';
+      room.passwordSalt = undefined;
+      room.passwordVerifier = undefined;
+    }
+
+    room.accessVersion += 1;
+    room.accessUpdatedAt = Date.now();
+    const roomAccess = serializeRoomAccess(room);
+
+    broadcastToLocalClients(room, {
+      type: 'room:access-updated',
+      roomAccess,
+    });
+    publishRoomBus(code, {
+      type: 'room:access-updated',
+      origin: INSTANCE_ID,
+      roomCode: code,
+      roomAccess,
+    });
+
+    res.json({ ok: true, roomAccess });
+  });
+
+  app.post('/api/rooms/:code/verify', (req, res) => {
+    const code = normalizeRoomCode(req.params.code || '');
+    if (!ROOM_CODE_REGEX.test(code)) {
+      res.status(400).json({ error: 'Código de sala inválido.' });
+      return;
+    }
+    const body = (req.body || {}) as {
+      participantId?: string;
+      passwordProof?: string;
+      hostToken?: string;
+    };
+    const participantId = sanitizeText(body.participantId, 64);
+    const room = rooms.get(code);
+    if (!room) {
+      res.json({
+        allowed: true,
+        roomAccess: {
+          hostId: null,
+          accessMode: 'open',
+          allowParticipantUnmute: true,
+          version: 0,
+          updatedAt: Date.now(),
+        } satisfies RoomAccessState,
+      });
+      return;
+    }
+    const check = canParticipantEnterRoom(room, participantId, {
+      passwordProof: body.passwordProof,
+      hostToken: body.hostToken,
+    });
+    res.json({
+      allowed: check.allowed,
+      reason: check.reason,
+      message: check.message,
+      roomAccess: serializeRoomAccess(room),
     });
   });
 
@@ -776,6 +1380,12 @@ async function startServer() {
         handRaised: boolean;
         avatarColor: string;
       };
+      passwordProof?: string;
+      hostToken?: string;
+      isCreator?: boolean;
+      initialAccessMode?: RoomAccessMode;
+      initialPasswordSalt?: string;
+      initialPasswordVerifier?: string;
       events?: ClientWsMessage[];
     };
 
@@ -792,11 +1402,46 @@ async function startServer() {
     const now = Date.now();
 
     if (!client) {
+      const existingParticipants = getAllRoomParticipants(room).filter((p) => p.id !== participantId);
+      if (!room.hostId && (body.isCreator || existingParticipants.length === 0)) {
+        room.hostId = participantId;
+        if (body.hostToken) {
+          room.hostTokenHash = sha256HexServer(body.hostToken);
+        }
+        if (
+          body.isCreator &&
+          body.initialAccessMode === 'password' &&
+          isValidSalt(body.initialPasswordSalt) &&
+          isValidHex64(body.initialPasswordVerifier)
+        ) {
+          room.accessMode = 'password';
+          room.passwordSalt = body.initialPasswordSalt;
+          room.passwordVerifier = body.initialPasswordVerifier;
+        }
+        room.accessVersion += 1;
+        room.accessUpdatedAt = now;
+      }
+
+      const accessCheck = canParticipantEnterRoom(room, participantId, {
+        passwordProof: body.passwordProof,
+        hostToken: body.hostToken,
+      });
+      if (!accessCheck.allowed) {
+        res.status(403).json({
+          denied: true,
+          reason: accessCheck.reason,
+          message: accessCheck.message,
+          roomAccess: serializeRoomAccess(room),
+        });
+        return;
+      }
+
+      const forceMutedByRoom = !room.allowParticipantUnmute && room.hostId !== participantId;
       room.remoteParticipants.delete(participantId);
       const participant: Participant = {
         id: participantId,
         name: sanitizeText(body.participant?.name, 48) || 'Convidado',
-        isMuted: Boolean(body.participant?.isMuted),
+        isMuted: forceMutedByRoom ? true : Boolean(body.participant?.isMuted),
         isCameraOff: Boolean(body.participant?.isCameraOff),
         isScreenSharing: Boolean(body.participant?.isScreenSharing),
         handRaised: Boolean(body.participant?.handRaised),
@@ -835,7 +1480,9 @@ async function startServer() {
       client.lastSeenAt = now;
       if (client.transport === 'http' && body.participant) {
         const p = client.participant;
-        const nextMuted = Boolean(body.participant.isMuted);
+        const isHost = room.hostId === participantId;
+        const nextMuted =
+          !room.allowParticipantUnmute && !isHost ? true : Boolean(body.participant.isMuted);
         const nextCam = Boolean(body.participant.isCameraOff);
         const nextScreen = Boolean(body.participant.isScreenSharing);
         const nextHand = Boolean(body.participant.handRaised);
@@ -877,6 +1524,7 @@ async function startServer() {
       roomCode: code,
       participants,
       messages: room.messages,
+      roomAccess: serializeRoomAccess(room),
       events: queuedEvents,
     });
   });
@@ -992,6 +1640,41 @@ async function startServer() {
         }
 
         const room = getOrCreateRoom(code);
+        const existingParticipants = getAllRoomParticipants(room).filter((p) => p.id !== participantId);
+        if (!room.hostId && (msg.isCreator || existingParticipants.length === 0)) {
+          room.hostId = participantId;
+          if (msg.hostToken) {
+            room.hostTokenHash = sha256HexServer(msg.hostToken);
+          }
+          if (
+            msg.isCreator &&
+            msg.initialAccessMode === 'password' &&
+            isValidSalt(msg.initialPasswordSalt) &&
+            isValidHex64(msg.initialPasswordVerifier)
+          ) {
+            room.accessMode = 'password';
+            room.passwordSalt = msg.initialPasswordSalt;
+            room.passwordVerifier = msg.initialPasswordVerifier;
+          }
+          room.accessVersion += 1;
+          room.accessUpdatedAt = Date.now();
+        }
+
+        const accessCheck = canParticipantEnterRoom(room, participantId, {
+          passwordProof: msg.passwordProof,
+          hostToken: msg.hostToken,
+        });
+        if (!accessCheck.allowed) {
+          ws.send(
+            JSON.stringify({
+              type: 'join:denied',
+              reason: accessCheck.reason || 'wrong_password',
+              message: accessCheck.message || 'Acesso negado à sala.',
+            } satisfies ServerWsMessage),
+          );
+          return;
+        }
+
         room.remoteParticipants.delete(participantId);
         const previous = room.clients.get(participantId);
         const wasHttpFallback = Boolean(previous && previous.transport === 'http');
@@ -1004,10 +1687,11 @@ async function startServer() {
           }
         }
 
+        const forceMutedByRoom = !room.allowParticipantUnmute && room.hostId !== participantId;
         const participant: Participant = {
           id: participantId,
           name: participantName,
-          isMuted: Boolean(msg.participant.isMuted),
+          isMuted: forceMutedByRoom ? true : Boolean(msg.participant.isMuted),
           isCameraOff: Boolean(msg.participant.isCameraOff),
           isScreenSharing: Boolean(msg.participant.isScreenSharing),
           handRaised: Boolean(msg.participant.handRaised),
@@ -1031,7 +1715,15 @@ async function startServer() {
           roomCode: code,
           participants: allParticipants,
           messages: room.messages,
+          roomAccess: serializeRoomAccess(room),
         });
+        if (forceMutedByRoom) {
+          sendToClient(activeClient, {
+            type: 'host:muted',
+            byName: 'Administrador',
+            reason: 'locked',
+          });
+        }
 
         // Flush any events queued while transitioning from HTTP sync
         if (previous && previous.pendingEvents.length > 0) {

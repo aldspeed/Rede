@@ -11,13 +11,21 @@ import { MeetingRoom } from './components/MeetingRoom';
 import { PreJoinLobby } from './components/PreJoinLobby';
 import { useMediaDevices } from './hooks/useMediaDevices';
 import { useVirtualBackground } from './hooks/useVirtualBackground';
-import type { RecentRoomRecord } from './types/meeting';
+import type { RecentRoomRecord, RoomAccessState } from './types/meeting';
 import {
   loadCustomBackgroundUrl,
   loadSavedBackgroundId,
   saveBackgroundId,
   saveCustomBackgroundUrl,
 } from './utils/backgrounds';
+import {
+  clearVerifiedProofForRoom,
+  generateRandomHex,
+  loadHostTokenForRoom,
+  loadVerifiedProofForRoom,
+  saveHostTokenForRoom,
+  sha256Hex,
+} from './utils/roomAuth';
 import {
   getAvatarColor,
   getParticipantId,
@@ -29,6 +37,29 @@ import {
 } from './utils/roomCode';
 
 type AppStage = 'home' | 'lobby' | 'room' | 'ended';
+
+const CREATOR_ROOMS_STORAGE_KEY = 'rda_creator_rooms_v1';
+
+function loadCreatorRooms(): Set<string> {
+  try {
+    const raw = sessionStorage.getItem(CREATOR_ROOMS_STORAGE_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw) as string[];
+    return Array.isArray(parsed) ? new Set(parsed) : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
+function saveCreatorRoom(code: string): void {
+  try {
+    const existing = loadCreatorRooms();
+    existing.add(code);
+    sessionStorage.setItem(CREATOR_ROOMS_STORAGE_KEY, JSON.stringify(Array.from(existing)));
+  } catch {
+    // ignore
+  }
+}
 
 export default function App() {
   const [stage, setStage] = useState<AppStage>(() => {
@@ -51,9 +82,24 @@ export default function App() {
   const [customBackgroundUrl, setCustomBackgroundUrl] = useState<string | null>(() =>
     loadCustomBackgroundUrl(),
   );
+  const [creatorRooms, setCreatorRooms] = useState<Set<string>>(() => loadCreatorRooms());
+  const [passwordProof, setPasswordProof] = useState<string | null>(() =>
+    roomCode ? loadVerifiedProofForRoom(roomCode) : null,
+  );
+  const [initialRoomAccess, setInitialRoomAccess] = useState<RoomAccessState | null>(null);
+  const [joinErrorMessage, setJoinErrorMessage] = useState<string | null>(null);
+  const [endedNotice, setEndedNotice] = useState<{ title: string; subtitle: string; canRejoin: boolean } | null>(
+    null,
+  );
 
   const participantId = useMemo(() => getParticipantId(), []);
   const avatarColor = useMemo(() => getAvatarColor(participantId), [participantId]);
+
+  const isCreator = Boolean(roomCode && creatorRooms.has(roomCode));
+  const hostToken = useMemo(() => {
+    if (!roomCode) return null;
+    return loadHostTokenForRoom(roomCode);
+  }, [roomCode, isCreator]);
 
   const {
     localStream,
@@ -76,6 +122,7 @@ export default function App() {
     initLocalMedia,
     stopLocalMedia,
     toggleMute,
+    forceMute,
     toggleCamera,
     startScreenShare,
     stopScreenShare,
@@ -154,45 +201,119 @@ export default function App() {
     setIsCreating(true);
     lobbyInitAttemptedRef.current = true;
     void initLocalMedia();
+    setJoinErrorMessage(null);
+    setEndedNotice(null);
+    setInitialRoomAccess(null);
+
+    const newHostToken = generateRandomHex(24);
+    const hostTokenHash = await sha256Hex(newHostToken);
+
     try {
-      const res = await fetch('/api/rooms', { method: 'POST' });
+      const res = await fetch('/api/rooms', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          creatorId: participantId,
+          hostTokenHash,
+        }),
+      });
       if (!res.ok) throw new Error('Falha ao criar sala');
-      const data = (await res.json()) as { roomCode: string };
+      const data = (await res.json()) as { roomCode: string; roomAccess?: RoomAccessState };
+      saveHostTokenForRoom(data.roomCode, newHostToken);
+      saveCreatorRoom(data.roomCode);
+      setCreatorRooms((prev) => new Set(prev).add(data.roomCode));
+      if (data.roomAccess) {
+        setInitialRoomAccess(data.roomAccess);
+      }
       setRoomCode(data.roomCode);
       setStage('lobby');
     } catch {
-      // Fallback client-side code if network hiccups; server accepts any valid code
       const chars = 'abcdefghijkmnpqrstuvwxyz23456789';
       const seg = (len: number) =>
         Array.from({ length: len }, () => chars[Math.floor(Math.random() * chars.length)]).join('');
-      setRoomCode(`${seg(3)}-${seg(4)}-${seg(3)}`);
+      const fallbackCode = `${seg(3)}-${seg(4)}-${seg(3)}`;
+      saveHostTokenForRoom(fallbackCode, newHostToken);
+      saveCreatorRoom(fallbackCode);
+      setCreatorRooms((prev) => new Set(prev).add(fallbackCode));
+      setRoomCode(fallbackCode);
       setStage('lobby');
     } finally {
       setIsCreating(false);
     }
-  }, [initLocalMedia]);
+  }, [initLocalMedia, participantId]);
 
   const handleJoinCode = useCallback(
     (code: string) => {
       lobbyInitAttemptedRef.current = true;
       void initLocalMedia();
+      setJoinErrorMessage(null);
+      setEndedNotice(null);
+      setInitialRoomAccess(null);
+      setPasswordProof(loadVerifiedProofForRoom(code));
       setRoomCode(code);
       setStage('lobby');
     },
     [initLocalMedia],
   );
 
-  const handleEnterRoom = useCallback(() => {
-    const trimmed = displayName.trim() || 'Convidado';
-    setDisplayName(trimmed);
-    saveDisplayName(trimmed);
-    setRecentRooms(saveRecentRoom(roomCode));
-    setStage('room');
-  }, [displayName, roomCode]);
+  const handleEnterRoom = useCallback(
+    (opts?: { verifiedProof?: string; initialRoomAccess?: RoomAccessState }) => {
+      const trimmed = displayName.trim() || 'Convidado';
+      setDisplayName(trimmed);
+      saveDisplayName(trimmed);
+      setRecentRooms(saveRecentRoom(roomCode));
+      if (opts?.verifiedProof) {
+        setPasswordProof(opts.verifiedProof);
+      }
+      if (opts?.initialRoomAccess) {
+        setInitialRoomAccess(opts.initialRoomAccess);
+      }
+      setJoinErrorMessage(null);
+      setEndedNotice(null);
+      setStage('room');
+    },
+    [displayName, roomCode],
+  );
+
+  const handleJoinDenied = useCallback(
+    (reason: 'wrong_password' | 'kicked', message: string) => {
+      if (reason === 'kicked') {
+        stopScreenShare();
+        stopLocalMedia();
+        setEndedNotice({
+          title: 'Você foi removido da sala',
+          subtitle: message || 'O administrador encerrou sua participação nesta chamada.',
+          canRejoin: false,
+        });
+        setStage('ended');
+        return;
+      }
+      clearVerifiedProofForRoom(roomCode);
+      setPasswordProof(null);
+      setJoinErrorMessage(message || 'Informe a senha correta da sala para participar.');
+      setStage('lobby');
+    },
+    [roomCode, stopLocalMedia, stopScreenShare],
+  );
+
+  const handleKicked = useCallback(
+    (message: string) => {
+      stopScreenShare();
+      stopLocalMedia();
+      setEndedNotice({
+        title: 'Você foi removido da sala',
+        subtitle: message || 'O administrador encerrou sua participação nesta chamada.',
+        canRejoin: false,
+      });
+      setStage('ended');
+    },
+    [stopLocalMedia, stopScreenShare],
+  );
 
   const handleLeaveRoom = useCallback(() => {
     stopScreenShare();
     stopLocalMedia();
+    setEndedNotice(null);
     setStage('ended');
   }, [stopLocalMedia, stopScreenShare]);
 
@@ -200,11 +321,14 @@ export default function App() {
     stopScreenShare();
     stopLocalMedia();
     setRoomCode('');
+    setJoinErrorMessage(null);
+    setEndedNotice(null);
     setStage('home');
   }, [stopLocalMedia, stopScreenShare]);
 
   const handleRejoinLobby = useCallback(() => {
     lobbyInitAttemptedRef.current = true;
+    setEndedNotice(null);
     setStage('lobby');
     void initLocalMedia();
   }, [initLocalMedia]);
@@ -224,6 +348,9 @@ export default function App() {
     return (
       <PreJoinLobby
         roomCode={roomCode}
+        participantId={participantId}
+        isCreator={isCreator}
+        hostToken={hostToken}
         displayName={displayName}
         onDisplayNameChange={setDisplayName}
         avatarColor={avatarColor}
@@ -243,6 +370,8 @@ export default function App() {
         customBackgroundUrl={customBackgroundUrl}
         isInitializingBg={isInitializingBg}
         bgError={bgError}
+        joinErrorMessage={joinErrorMessage}
+        onClearJoinError={() => setJoinErrorMessage(null)}
         onSelectBackground={handleSelectBackground}
         onUploadCustomBackground={handleUploadCustomBackground}
         onToggleMute={() => {
@@ -270,6 +399,7 @@ export default function App() {
   }
 
   if (stage === 'ended') {
+    const canRejoin = endedNotice ? endedNotice.canRejoin : true;
     return (
       <div className="min-h-dvh bg-slate-50 text-slate-900 flex flex-col">
         <header className="border-b border-slate-200 bg-white">
@@ -284,22 +414,31 @@ export default function App() {
         <main className="flex-1 flex items-center justify-center p-6">
           <div className="w-full max-w-md bg-white border border-slate-200 rounded-2xl p-8 text-center">
             <h1 className="font-display text-2xl font-bold text-slate-900 mb-2">
-              Você saiu da reunião
+              {endedNotice ? endedNotice.title : 'Você saiu da reunião'}
             </h1>
             <p className="text-sm text-slate-600 mb-6">
-              A chamada na sala <span className="font-mono font-medium text-slate-900">{roomCode}</span>{' '}
-              foi encerrada neste dispositivo.
+              {endedNotice ? (
+                endedNotice.subtitle
+              ) : (
+                <>
+                  A chamada na sala{' '}
+                  <span className="font-mono font-medium text-slate-900">{roomCode}</span> foi
+                  encerrada neste dispositivo.
+                </>
+              )}
             </p>
 
             <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-center gap-3">
-              <button
-                type="button"
-                onClick={handleRejoinLobby}
-                className="inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold text-blue-600 bg-blue-50 hover:bg-blue-100 rounded-lg transition-colors cursor-pointer"
-              >
-                <RotateCcw className="w-4 h-4" aria-hidden="true" />
-                <span>Participar novamente</span>
-              </button>
+              {canRejoin && (
+                <button
+                  type="button"
+                  onClick={handleRejoinLobby}
+                  className="inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold text-blue-600 bg-blue-50 hover:bg-blue-100 rounded-lg transition-colors cursor-pointer"
+                >
+                  <RotateCcw className="w-4 h-4" aria-hidden="true" />
+                  <span>Participar novamente</span>
+                </button>
+              )}
 
               <button
                 type="button"
@@ -330,6 +469,10 @@ export default function App() {
     <MeetingRoom
       roomCode={roomCode}
       participantId={participantId}
+      isCreator={isCreator}
+      hostToken={hostToken}
+      passwordProof={passwordProof}
+      initialRoomAccess={initialRoomAccess}
       displayName={displayName || 'Convidado'}
       avatarColor={avatarColor}
       localStream={effectiveStream}
@@ -358,6 +501,7 @@ export default function App() {
       onToggleMute={() => {
         void toggleMute();
       }}
+      onForceMute={forceMute}
       onToggleCamera={() => {
         void toggleCamera();
       }}
@@ -370,6 +514,8 @@ export default function App() {
       isRequestingMic={isRequestingMic}
       micPermissionBlocked={micPermissionBlocked}
       micAttemptCount={micAttemptCount}
+      onJoinDenied={handleJoinDenied}
+      onKicked={handleKicked}
       onLeave={handleLeaveRoom}
     />
   );

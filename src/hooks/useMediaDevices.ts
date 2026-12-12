@@ -817,6 +817,13 @@ export function useMediaDevices() {
     };
   }, [micPermissionBlocked, refreshDevices]);
 
+  const forceMute = useCallback(() => {
+    setIsMuted(true);
+    localStreamRef.current?.getAudioTracks().forEach((t) => {
+      t.enabled = false;
+    });
+  }, []);
+
   useEffect(() => {
     const handler = () => {
       void refreshDevices();
@@ -849,6 +856,7 @@ export function useMediaDevices() {
     initLocalMedia,
     stopLocalMedia,
     toggleMute,
+    forceMute,
     toggleCamera,
     startScreenShare,
     stopScreenShare,

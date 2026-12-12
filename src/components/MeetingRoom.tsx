@@ -3,9 +3,11 @@ import {
   Captions,
   Check,
   Copy,
+  Globe,
   Hand,
   Image as ImageIcon,
   Info,
+  KeyRound,
   LayoutGrid,
   Maximize2,
   MessageSquare,
@@ -16,6 +18,7 @@ import {
   PhoneOff,
   RefreshCw,
   Settings,
+  ShieldCheck,
   Smile,
   SwitchCamera,
   Users,
@@ -25,7 +28,7 @@ import {
 } from 'lucide-react';
 import type { MediaDeviceLists } from '../hooks/useMediaDevices';
 import { useMeetingRoom } from '../hooks/useMeetingRoom';
-import type { Participant } from '../types/meeting';
+import type { Participant, RoomAccessState } from '../types/meeting';
 import { buildShareUrl, formatDuration } from '../utils/roomCode';
 import { BackgroundPicker } from './BackgroundPicker';
 import { BrandLogo } from './BrandLogo';
@@ -54,6 +57,10 @@ const REACTION_EMOJIS = ['👍', '👏', '❤️', '🎉', '😂', '😮'];
 interface MeetingRoomProps {
   roomCode: string;
   participantId: string;
+  isCreator: boolean;
+  hostToken: string | null;
+  passwordProof: string | null;
+  initialRoomAccess: RoomAccessState | null;
   displayName: string;
   avatarColor: string;
   localStream: MediaStream | null;
@@ -76,6 +83,7 @@ interface MeetingRoomProps {
   onSelectVideoInput: (id: string) => void;
   onSelectAudioOutput: (id: string) => void;
   onToggleMute: () => void;
+  onForceMute: () => void;
   onToggleCamera: () => void;
   onSwitchFacingMode: () => void;
   onStartScreenShare: () => Promise<MediaStream | null>;
@@ -84,12 +92,18 @@ interface MeetingRoomProps {
   isRequestingMic: boolean;
   micPermissionBlocked: boolean;
   micAttemptCount: number;
+  onJoinDenied: (reason: 'wrong_password' | 'kicked', message: string) => void;
+  onKicked: (message: string) => void;
   onLeave: () => void;
 }
 
 export function MeetingRoom({
   roomCode,
   participantId,
+  isCreator,
+  hostToken,
+  passwordProof,
+  initialRoomAccess,
   displayName,
   avatarColor,
   localStream,
@@ -112,6 +126,7 @@ export function MeetingRoom({
   onSelectVideoInput,
   onSelectAudioOutput,
   onToggleMute,
+  onForceMute,
   onToggleCamera,
   onSwitchFacingMode,
   onStartScreenShare,
@@ -120,6 +135,8 @@ export function MeetingRoom({
   isRequestingMic,
   micPermissionBlocked,
   micAttemptCount,
+  onJoinDenied,
+  onKicked,
   onLeave,
 }: MeetingRoomProps) {
   const [handRaised, setHandRaised] = useState(false);
@@ -132,6 +149,7 @@ export function MeetingRoom({
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [showBackgroundsModal, setShowBackgroundsModal] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
+  const [micLockedTip, setMicLockedTip] = useState<string | null>(null);
 
   const prevMessageCountRef = useRef(0);
 
@@ -146,8 +164,17 @@ export function MeetingRoom({
     setCaptionsEnabled,
     captionsSupported,
     serverError,
+    roomAccess,
+    isAdmin,
+    adminNotice,
+    clearAdminNotice,
     sendChatMessage,
     sendReaction,
+    muteParticipant,
+    muteAllParticipants,
+    setAllowParticipantUnmute,
+    updateRoomAccess,
+    kickParticipant,
   } = useMeetingRoom({
     roomCode,
     participantId,
@@ -159,7 +186,25 @@ export function MeetingRoom({
     isCameraOff,
     handRaised,
     enabled: true,
+    isCreator,
+    hostToken,
+    passwordProof,
+    initialRoomAccess,
+    onForceMute,
+    onJoinDenied,
+    onKicked,
   });
+
+  const isMicLockedForUser = !isAdmin && !roomAccess.allowParticipantUnmute;
+
+  const handleToggleMuteClick = useCallback(() => {
+    if (isMicLockedForUser) {
+      setMicLockedTip('O administrador bloqueou o microfone para participantes.');
+      window.setTimeout(() => setMicLockedTip(null), 3500);
+      return;
+    }
+    onToggleMute();
+  }, [isMicLockedForUser, onToggleMute]);
 
   // Track unread chat messages when drawer is closed or on another tab
   useEffect(() => {
@@ -196,7 +241,7 @@ export function MeetingRoom({
       const key = e.key.toLowerCase();
       if (key === 'm') {
         e.preventDefault();
-        onToggleMute();
+        handleToggleMuteClick();
       } else if (key === 'v') {
         e.preventDefault();
         onToggleCamera();
@@ -212,7 +257,7 @@ export function MeetingRoom({
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [onToggleCamera, onToggleMute]);
+  }, [handleToggleMuteClick, onToggleCamera]);
 
   // Ensure local participant is always represented even before first WS snapshot settles
   const effectiveParticipants: Participant[] = useMemo(() => {
@@ -346,6 +391,33 @@ export function MeetingRoom({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => openDrawer('details')}
+            title={
+              roomAccess.accessMode === 'password'
+                ? 'Sala restrita com senha'
+                : 'Sala aberta a todos'
+            }
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
+              roomAccess.accessMode === 'password'
+                ? 'bg-amber-500/15 text-amber-300 border border-amber-500/35 hover:bg-amber-500/25'
+                : 'bg-slate-800/80 text-slate-300 hover:text-white hover:bg-slate-800'
+            }`}
+          >
+            {roomAccess.accessMode === 'password' ? (
+              <>
+                <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
+                <span className="hidden sm:inline">Com senha</span>
+              </>
+            ) : (
+              <>
+                <Globe className="w-3.5 h-3.5" aria-hidden="true" />
+                <span className="hidden sm:inline">Aberta</span>
+              </>
+            )}
+          </button>
+
           {effectiveParticipants.length > 1 && (
             <button
               type="button"
@@ -392,6 +464,26 @@ export function MeetingRoom({
       {/* Main Video Stage + Optional Side Drawer */}
       <div className="flex-1 flex min-h-0 relative">
         <main className="flex-1 min-w-0 p-3 sm:p-4 flex flex-col relative overflow-hidden">
+          {(adminNotice || micLockedTip) && (
+            <div className="mb-3 mx-auto max-w-xl flex items-center justify-between gap-3 px-4 py-2 rounded-xl bg-blue-600/20 border border-blue-500/40 text-xs text-blue-100">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-blue-300 shrink-0" aria-hidden="true" />
+                <span>{micLockedTip || adminNotice}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  clearAdminNotice();
+                  setMicLockedTip(null);
+                }}
+                aria-label="Fechar aviso"
+                className="text-blue-200 hover:text-white cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           {isSpotlightView && spotlightParticipant ? (
             <div className="flex-1 min-h-0 flex flex-col lg:flex-row gap-3">
               {/* Primary Stage */}
@@ -402,6 +494,13 @@ export function MeetingRoom({
                   isLocal={spotlightParticipant.id === participantId}
                   isMirrored={isMirrorEnabled}
                   isPinned={pinnedId === spotlightParticipant.id}
+                  isHost={spotlightParticipant.id === roomAccess.hostId}
+                  canAdminMute={
+                    isAdmin &&
+                    spotlightParticipant.id !== participantId &&
+                    !spotlightParticipant.isMuted
+                  }
+                  onAdminMute={muteParticipant}
                   onTogglePin={handleTogglePin}
                   audioOutputDeviceId={selectedAudioOutput}
                 />
@@ -419,6 +518,9 @@ export function MeetingRoom({
                         isLocal={p.id === participantId}
                         isMirrored={isMirrorEnabled}
                         isPinned={pinnedId === p.id}
+                        isHost={p.id === roomAccess.hostId}
+                        canAdminMute={isAdmin && p.id !== participantId && !p.isMuted}
+                        onAdminMute={muteParticipant}
                         onTogglePin={handleTogglePin}
                         audioOutputDeviceId={selectedAudioOutput}
                         compact
@@ -441,6 +543,9 @@ export function MeetingRoom({
                   isLocal={p.id === participantId}
                   isMirrored={isMirrorEnabled}
                   isPinned={pinnedId === p.id}
+                  isHost={p.id === roomAccess.hostId}
+                  canAdminMute={isAdmin && p.id !== participantId && !p.isMuted}
+                  onAdminMute={muteParticipant}
                   onTogglePin={handleTogglePin}
                   audioOutputDeviceId={selectedAudioOutput}
                 />
@@ -460,7 +565,7 @@ export function MeetingRoom({
               <div className="flex flex-wrap items-center justify-center gap-2.5">
                 <button
                   type="button"
-                  onClick={onToggleMute}
+                  onClick={handleToggleMuteClick}
                   disabled={isRequestingMic}
                   className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-amber-400/20 hover:bg-amber-400/30 border border-amber-400/40 font-semibold text-amber-200 disabled:opacity-60 cursor-pointer"
                 >
@@ -568,6 +673,13 @@ export function MeetingRoom({
               onTogglePin={(id) => setPinnedId((prev) => (prev === id ? null : id))}
               messages={messages}
               onSendMessage={sendChatMessage}
+              isAdmin={isAdmin}
+              roomAccess={roomAccess}
+              onMuteParticipant={muteParticipant}
+              onMuteAll={muteAllParticipants}
+              onToggleAllowUnmute={setAllowParticipantUnmute}
+              onUpdateRoomAccess={updateRoomAccess}
+              onKickParticipant={kickParticipant}
             />
           </div>
         )}
@@ -595,15 +707,27 @@ export function MeetingRoom({
         <div className="flex items-center justify-center gap-2 sm:gap-2.5 flex-1 md:flex-initial">
           <button
             type="button"
-            onClick={onToggleMute}
+            onClick={handleToggleMuteClick}
             disabled={isRequestingMic}
-            aria-label={isMuted ? 'Ativar microfone (M)' : 'Desativar microfone (M)'}
-            title={isMuted ? 'Ativar microfone (M)' : 'Desativar microfone (M)'}
+            aria-label={
+              isMicLockedForUser
+                ? 'Microfone bloqueado pelo administrador'
+                : isMuted
+                  ? 'Ativar microfone (M)'
+                  : 'Desativar microfone (M)'
+            }
+            title={
+              isMicLockedForUser
+                ? 'Microfone bloqueado pelo administrador'
+                : isMuted
+                  ? 'Ativar microfone (M)'
+                  : 'Desativar microfone (M)'
+            }
             className={`w-11 h-11 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
               isMuted
                 ? 'bg-red-600 hover:bg-red-700 text-white'
                 : 'bg-slate-800 hover:bg-slate-700 text-slate-100'
-            }`}
+            } ${isMicLockedForUser ? 'opacity-75' : ''}`}
           >
             {isRequestingMic ? (
               <RefreshCw className="w-5 h-5 animate-spin" />

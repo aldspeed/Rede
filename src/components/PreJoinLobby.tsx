@@ -4,18 +4,29 @@ import {
   ArrowLeft,
   Check,
   Copy,
+  Eye,
+  EyeOff,
+  Globe,
   Image as ImageIcon,
+  KeyRound,
   Mic,
   MicOff,
   RefreshCw,
+  ShieldCheck,
   SwitchCamera,
   Video,
   VideoOff,
   Users,
 } from 'lucide-react';
-import type { RoomSummary } from '../types/meeting';
+import type { RoomAccessMode, RoomAccessState, RoomSummary } from '../types/meeting';
 import type { MediaDeviceLists } from '../hooks/useMediaDevices';
 import { useAudioLevel } from '../hooks/useAudioLevel';
+import {
+  computeRoomPasswordVerifier,
+  generateRandomHex,
+  saveVerifiedProofForRoom,
+  timingSafeEqualHex,
+} from '../utils/roomAuth';
 import { buildShareUrl, getInitials } from '../utils/roomCode';
 import { BackgroundPicker } from './BackgroundPicker';
 import { BrandLogo } from './BrandLogo';
@@ -56,6 +67,9 @@ const MicLevelMeter = memo(function MicLevelMeter({
 
 interface PreJoinLobbyProps {
   roomCode: string;
+  participantId: string;
+  isCreator: boolean;
+  hostToken: string | null;
   displayName: string;
   onDisplayNameChange: (name: string) => void;
   avatarColor: string;
@@ -75,6 +89,8 @@ interface PreJoinLobbyProps {
   customBackgroundUrl: string | null;
   isInitializingBg: boolean;
   bgError: string | null;
+  joinErrorMessage?: string | null;
+  onClearJoinError?: () => void;
   onSelectBackground: (id: string) => void;
   onUploadCustomBackground: (dataUrl: string) => void;
   onToggleMute: () => void;
@@ -83,12 +99,15 @@ interface PreJoinLobbyProps {
   onSelectAudioInput: (deviceId: string) => void;
   onSelectVideoInput: (deviceId: string) => void;
   onRetryMedia: () => void;
-  onJoinCall: () => void;
+  onJoinCall: (opts?: { verifiedProof?: string; initialRoomAccess?: RoomAccessState }) => void;
   onBack: () => void;
 }
 
 export function PreJoinLobby({
   roomCode,
+  participantId,
+  isCreator,
+  hostToken,
   displayName,
   onDisplayNameChange,
   avatarColor,
@@ -108,6 +127,8 @@ export function PreJoinLobby({
   customBackgroundUrl,
   isInitializingBg,
   bgError,
+  joinErrorMessage,
+  onClearJoinError,
   onSelectBackground,
   onUploadCustomBackground,
   onToggleMute,
@@ -121,9 +142,24 @@ export function PreJoinLobby({
 }: PreJoinLobbyProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [roomSummary, setRoomSummary] = useState<RoomSummary | null>(null);
+  const [remoteAccess, setRemoteAccess] = useState<RoomAccessState | null>(null);
   const [copied, setCopied] = useState(false);
   const [nameError, setNameError] = useState<string | null>(null);
   const [showBgPicker, setShowBgPicker] = useState(false);
+
+  // Creator room access setup state
+  const [creatorAccessMode, setCreatorAccessMode] = useState<RoomAccessMode>('open');
+  const [creatorPassword, setCreatorPassword] = useState('');
+  const [showCreatorPass, setShowCreatorPass] = useState(false);
+
+  // Guest password verification state
+  const [guestPassword, setGuestPassword] = useState('');
+  const [showGuestPass, setShowGuestPass] = useState(false);
+  const [passwordError, setPasswordError] = useState<string | null>(null);
+  const [isVerifying, setIsVerifying] = useState(false);
+
+  const remoteAccessRef = useRef<RoomAccessState | null>(null);
+  remoteAccessRef.current = remoteAccess;
 
   useEffect(() => {
     const el = videoRef.current;
@@ -143,6 +179,31 @@ export function PreJoinLobby({
     const mqttPeers = new Map<string, { id: string; name: string; avatarColor: string; lastSeen: number }>();
     let serverPeers: Array<{ id: string; name: string; avatarColor: string }> = [];
 
+    const adoptAccess = (incoming?: Partial<RoomAccessState> | null) => {
+      if (!active || !incoming) return;
+      const prev = remoteAccessRef.current;
+      const incomingVersion = incoming.version ?? 0;
+      const incomingUpdated = incoming.updatedAt ?? 0;
+      const shouldUpdate =
+        !prev ||
+        incomingVersion > prev.version ||
+        (!prev.hostId && Boolean(incoming.hostId)) ||
+        (incomingVersion === prev.version && incomingUpdated > prev.updatedAt) ||
+        (incoming.accessMode === 'password' && prev.accessMode === 'open' && incomingVersion >= prev.version);
+      if (!shouldUpdate) return;
+      const next: RoomAccessState = {
+        hostId: incoming.hostId ?? prev?.hostId ?? null,
+        accessMode: incoming.accessMode === 'password' ? 'password' : 'open',
+        allowParticipantUnmute: incoming.allowParticipantUnmute !== false,
+        passwordSalt: incoming.passwordSalt,
+        passwordVerifier: incoming.passwordVerifier,
+        version: incomingVersion,
+        updatedAt: incomingUpdated || Date.now(),
+      };
+      remoteAccessRef.current = next;
+      setRemoteAccess(next);
+    };
+
     const updateMergedSummary = () => {
       if (!active) return;
       const now = Date.now();
@@ -156,11 +217,18 @@ export function PreJoinLobby({
         }
       }
       const list = Array.from(map.values());
+      const currentAccess = remoteAccessRef.current;
       setRoomSummary({
         roomCode,
-        exists: list.length > 0,
+        exists: list.length > 0 || Boolean(currentAccess?.hostId) || currentAccess?.accessMode === 'password',
         participantCount: list.length,
         participants: list,
+        hostId: currentAccess?.hostId ?? null,
+        accessMode: currentAccess?.accessMode ?? 'open',
+        allowParticipantUnmute: currentAccess?.allowParticipantUnmute ?? true,
+        passwordSalt: currentAccess?.passwordSalt,
+        passwordVerifier: currentAccess?.passwordVerifier,
+        version: currentAccess?.version ?? 0,
       });
     };
 
@@ -172,6 +240,17 @@ export function PreJoinLobby({
         const data = (await res.json()) as RoomSummary;
         if (active) {
           serverPeers = data.participants || [];
+          if (data.exists || data.accessMode === 'password' || data.hostId) {
+            adoptAccess({
+              hostId: data.hostId,
+              accessMode: data.accessMode,
+              allowParticipantUnmute: data.allowParticipantUnmute,
+              passwordSalt: data.passwordSalt,
+              passwordVerifier: data.passwordVerifier,
+              version: data.version,
+              updatedAt: Date.now(),
+            });
+          }
           updateMergedSummary();
         }
       } catch {
@@ -206,7 +285,11 @@ export function PreJoinLobby({
           targetId?: string;
           participantId?: string;
           participant?: { id: string; name: string; avatarColor: string };
+          roomAccess?: RoomAccessState;
         };
+        if (pkt.roomAccess) {
+          adoptAccess(pkt.roomAccess);
+        }
         if (
           (pkt.kind === 'presence:reply' && (!pkt.targetId || pkt.targetId === peekerId) && pkt.participant) ||
           ((pkt.kind === 'hello' || pkt.kind === 'heartbeat' || pkt.kind === 'participant:updated') && pkt.participant)
@@ -220,6 +303,8 @@ export function PreJoinLobby({
           updateMergedSummary();
         } else if (pkt.kind === 'participant:left' && pkt.participantId) {
           mqttPeers.delete(pkt.participantId);
+          updateMergedSummary();
+        } else if (pkt.kind === 'room:access') {
           updateMergedSummary();
         }
       } catch {
@@ -241,6 +326,11 @@ export function PreJoinLobby({
       }
     };
   }, [roomCode]);
+
+  const effectiveIsAdmin = isCreator || remoteAccess?.hostId === participantId;
+  const requiresPassword =
+    !effectiveIsAdmin &&
+    (remoteAccess?.accessMode === 'password' || Boolean(joinErrorMessage));
 
   const handleCopyLink = async () => {
     const shareUrl = buildShareUrl(roomCode);
@@ -269,14 +359,151 @@ export function PreJoinLobby({
     }
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!displayName.trim()) {
       setNameError('Digite seu nome para aparecer aos outros participantes.');
       return;
     }
     setNameError(null);
-    onJoinCall();
+    setPasswordError(null);
+    onClearJoinError?.();
+
+    if (effectiveIsAdmin) {
+      if (creatorAccessMode === 'password') {
+        const cleanPass = creatorPassword.trim();
+        if (!cleanPass) {
+          setPasswordError('Defina uma senha para abrir a sala como restrita.');
+          return;
+        }
+        setIsVerifying(true);
+        try {
+          const salt = generateRandomHex(16);
+          const verifier = await computeRoomPasswordVerifier(roomCode, salt, cleanPass);
+          const initialRoomAccess: RoomAccessState = {
+            hostId: participantId,
+            accessMode: 'password',
+            allowParticipantUnmute: true,
+            passwordSalt: salt,
+            passwordVerifier: verifier,
+            version: Math.max((remoteAccess?.version ?? 0) + 1, 2),
+            updatedAt: Date.now(),
+          };
+          void fetch(`/api/rooms/${encodeURIComponent(roomCode)}/access`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              participantId,
+              hostToken: hostToken || undefined,
+              accessMode: 'password',
+              passwordSalt: salt,
+              passwordVerifier: verifier,
+            }),
+          }).catch(() => {});
+          onJoinCall({ initialRoomAccess });
+        } finally {
+          setIsVerifying(false);
+        }
+        return;
+      }
+
+      const initialRoomAccess: RoomAccessState = {
+        hostId: participantId,
+        accessMode: 'open',
+        allowParticipantUnmute: remoteAccess?.allowParticipantUnmute ?? true,
+        version: Math.max((remoteAccess?.version ?? 0) + 1, 1),
+        updatedAt: Date.now(),
+      };
+      onJoinCall({ initialRoomAccess });
+      return;
+    }
+
+    if (requiresPassword) {
+      const cleanPass = guestPassword.trim();
+      if (!cleanPass) {
+        setPasswordError('Informe a senha da sala para participar.');
+        return;
+      }
+
+      setIsVerifying(true);
+      try {
+        let activeAccess = remoteAccessRef.current;
+
+        // If we don't have passwordSalt locally yet, inspect server room state first
+        if (!activeAccess?.passwordSalt) {
+          try {
+            const res = await fetch(`/api/rooms/${encodeURIComponent(roomCode)}`);
+            if (res.ok) {
+              const summary = (await res.json()) as RoomSummary;
+              if (summary.accessMode === 'password' && summary.passwordSalt) {
+                activeAccess = {
+                  hostId: summary.hostId,
+                  accessMode: summary.accessMode,
+                  allowParticipantUnmute: summary.allowParticipantUnmute,
+                  passwordSalt: summary.passwordSalt,
+                  passwordVerifier: summary.passwordVerifier,
+                  version: summary.version,
+                  updatedAt: Date.now(),
+                };
+              }
+            }
+          } catch {
+            // ignore fetch failure and fall through
+          }
+        }
+
+        if (activeAccess?.accessMode === 'password' && activeAccess.passwordSalt) {
+          const proof = await computeRoomPasswordVerifier(
+            roomCode,
+            activeAccess.passwordSalt,
+            cleanPass,
+          );
+
+          if (activeAccess.passwordVerifier) {
+            if (!timingSafeEqualHex(proof, activeAccess.passwordVerifier)) {
+              setPasswordError('Senha incorreta. Confira com o administrador da sala.');
+              return;
+            }
+          } else {
+            const verifyRes = await fetch(`/api/rooms/${encodeURIComponent(roomCode)}/verify`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                participantId,
+                passwordProof: proof,
+              }),
+            });
+            if (verifyRes.ok) {
+              const data = (await verifyRes.json()) as {
+                allowed: boolean;
+                message?: string;
+                roomAccess?: RoomAccessState;
+              };
+              if (!data.allowed) {
+                setPasswordError(data.message || 'Senha incorreta.');
+                return;
+              }
+              if (data.roomAccess) activeAccess = data.roomAccess;
+            }
+          }
+
+          saveVerifiedProofForRoom(roomCode, proof);
+          onJoinCall({
+            verifiedProof: proof,
+            initialRoomAccess: activeAccess,
+          });
+          return;
+        }
+
+        // If room switched back to open while guest typed, allow cleanly
+        onJoinCall({ initialRoomAccess: activeAccess || undefined });
+      } finally {
+        setIsVerifying(false);
+      }
+      return;
+    }
+
+    onJoinCall({ initialRoomAccess: remoteAccess || undefined });
   };
 
   const hasLiveVideo = Boolean(
@@ -558,13 +785,13 @@ export function PreJoinLobby({
             <h1 className="font-display text-2xl font-bold text-slate-900 mb-2">
               Pronto para participar?
             </h1>
-            <p className="text-sm text-slate-600 mb-6">
+            <p className="text-sm text-slate-600 mb-5">
               Confira seu áudio e vídeo antes de entrar na sala{' '}
               <span className="font-mono font-medium text-slate-900">{roomCode}</span>.
             </p>
 
-            {/* Live Room Presence from Server */}
-            <div className="mb-6 pb-5 border-b border-slate-200 flex items-start gap-3">
+            {/* Live Room Presence */}
+            <div className="mb-5 pb-4 border-b border-slate-200 flex items-start gap-3">
               <Users className="w-4 h-4 text-slate-500 mt-0.5 shrink-0" aria-hidden="true" />
               <div className="text-sm">
                 {roomSummary && roomSummary.participantCount > 0 ? (
@@ -585,7 +812,12 @@ export function PreJoinLobby({
               </div>
             </div>
 
-            <form onSubmit={handleSubmit} className="space-y-4">
+            <form
+              onSubmit={(e) => {
+                void handleSubmit(e);
+              }}
+              className="space-y-4"
+            >
               <div>
                 <label
                   htmlFor="display-name-input"
@@ -612,11 +844,148 @@ export function PreJoinLobby({
                 )}
               </div>
 
+              {/* Creator Room Access Configuration */}
+              {effectiveIsAdmin && (
+                <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800">
+                      <ShieldCheck className="w-4 h-4 text-blue-600" aria-hidden="true" />
+                      <span>Controle da sala (Adm)</span>
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-1.5 p-1 bg-white border border-slate-200 rounded-lg">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCreatorAccessMode('open');
+                        setPasswordError(null);
+                      }}
+                      className={`py-2 px-2.5 rounded-md text-xs font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                        creatorAccessMode === 'open'
+                          ? 'bg-blue-600 text-white'
+                          : 'text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      <Globe className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Aberta a todos</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCreatorAccessMode('password');
+                        setPasswordError(null);
+                      }}
+                      className={`py-2 px-2.5 rounded-md text-xs font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                        creatorAccessMode === 'password'
+                          ? 'bg-amber-600 text-white'
+                          : 'text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Com senha</span>
+                    </button>
+                  </div>
+
+                  {creatorAccessMode === 'password' && (
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="creator-room-password"
+                        className="block text-xs font-medium text-slate-700"
+                      >
+                        Senha de acesso da sala
+                      </label>
+                      <div className="relative">
+                        <input
+                          id="creator-room-password"
+                          type={showCreatorPass ? 'text' : 'password'}
+                          maxLength={48}
+                          autoComplete="new-password"
+                          value={creatorPassword}
+                          onChange={(e) => {
+                            setCreatorPassword(e.target.value);
+                            if (passwordError) setPasswordError(null);
+                          }}
+                          placeholder="Digite uma senha para os convidados"
+                          className="w-full pl-3.5 pr-9 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-blue-600"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowCreatorPass((prev) => !prev)}
+                          aria-label={showCreatorPass ? 'Ocultar senha' : 'Mostrar senha'}
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-800 cursor-pointer"
+                        >
+                          {showCreatorPass ? (
+                            <EyeOff className="w-4 h-4" />
+                          ) : (
+                            <Eye className="w-4 h-4" />
+                          )}
+                        </button>
+                      </div>
+                      <p className="text-[11px] text-slate-500">
+                        Você também poderá silenciar microfones ou alterar a senha durante a reunião.
+                      </p>
+                    </div>
+                  )}
+
+                  {passwordError && (
+                    <p role="alert" className="text-xs text-red-600">
+                      {passwordError}
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {/* Guest Password Gate when room is restricted */}
+              {requiresPassword && (
+                <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 space-y-2.5">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-amber-900">
+                    <KeyRound className="w-4 h-4 text-amber-700 shrink-0" aria-hidden="true" />
+                    <span>Sala restrita com senha</span>
+                  </div>
+                  <div className="relative">
+                    <input
+                      id="guest-room-password"
+                      type={showGuestPass ? 'text' : 'password'}
+                      maxLength={48}
+                      autoComplete="off"
+                      value={guestPassword}
+                      onChange={(e) => {
+                        setGuestPassword(e.target.value);
+                        if (passwordError) setPasswordError(null);
+                        onClearJoinError?.();
+                      }}
+                      placeholder="Digite a senha fornecida pelo administrador"
+                      aria-label="Senha da sala"
+                      className="w-full pl-3.5 pr-9 py-2.5 text-sm bg-white border border-amber-300 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-blue-600"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowGuestPass((prev) => !prev)}
+                      aria-label={showGuestPass ? 'Ocultar senha' : 'Mostrar senha'}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-800 cursor-pointer"
+                    >
+                      {showGuestPass ? (
+                        <EyeOff className="w-4 h-4" />
+                      ) : (
+                        <Eye className="w-4 h-4" />
+                      )}
+                    </button>
+                  </div>
+                  {(passwordError || joinErrorMessage) && (
+                    <p role="alert" className="text-xs font-medium text-red-700">
+                      {passwordError || joinErrorMessage}
+                    </p>
+                  )}
+                </div>
+              )}
+
               <button
                 type="submit"
-                className="w-full py-3 px-5 text-sm font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
+                disabled={isVerifying}
+                className="w-full py-3 px-5 text-sm font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-60 rounded-lg transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
               >
-                Participar agora
+                {isVerifying ? 'Verificando acesso...' : 'Participar agora'}
               </button>
             </form>
           </div>
