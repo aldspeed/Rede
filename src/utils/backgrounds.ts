@@ -27,31 +27,31 @@ export const BACKGROUND_OPTIONS: BackgroundOption[] = [
     id: 'fellowship',
     label: 'Sala de Comunhão',
     mode: 'image',
-    imageUrl: '/src/assets/images/bg_fellowship_hall_1797108769864.jpg',
+    imageUrl: '/src/assets/images/bg_real_sala_comunhao_1797109170033.jpg',
   },
   {
     id: 'library',
     label: 'Biblioteca de Estudo',
     mode: 'image',
-    imageUrl: '/src/assets/images/bg_study_library_1797108769732.jpg',
+    imageUrl: '/src/assets/images/bg_real_biblioteca_1797109170718.jpg',
+  },
+  {
+    id: 'office',
+    label: 'Escritório em Casa',
+    mode: 'image',
+    imageUrl: '/src/assets/images/bg_real_escritorio_1797109171208.jpg',
   },
   {
     id: 'living',
-    label: 'Sala Aconchegante',
+    label: 'Sala de Estar',
     mode: 'image',
-    imageUrl: '/src/assets/images/bg_modern_living_1797108768328.jpg',
+    imageUrl: '/src/assets/images/bg_real_sala_estar_1797109171469.jpg',
   },
   {
     id: 'garden',
-    label: 'Jardim Tranquilo',
+    label: 'Varanda e Jardim',
     mode: 'image',
-    imageUrl: '/src/assets/images/bg_peaceful_garden_1797108768620.jpg',
-  },
-  {
-    id: 'studio',
-    label: 'Estúdio Claro',
-    mode: 'image',
-    imageUrl: '/src/assets/images/bg_minimal_studio_1797108769407.jpg',
+    imageUrl: '/src/assets/images/bg_real_jardim_1797109171754.jpg',
   },
 ];
 
@@ -62,6 +62,7 @@ export function loadSavedBackgroundId(): string {
   try {
     const saved = localStorage.getItem(BG_ID_KEY);
     if (!saved) return 'none';
+    if (saved === 'studio') return 'office';
     if (saved === 'custom') return loadCustomBackgroundUrl() ? 'custom' : 'none';
     if (BACKGROUND_OPTIONS.some((o) => o.id === saved)) return saved;
     return 'none';
